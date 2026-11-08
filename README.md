@@ -15,7 +15,8 @@ players left it becomes a classic pong court. Try it at `/arena` (you're P1, mov
 
 The game server runs the engine at 60 Hz and sends a compact snapshot of the arena 30 times a second. Clients
 only send paddle input. They smooth everything between snapshots, and move their own paddle immediately so it
-feels responsive. Every player has 3 lives; run out and your goal collapses. The last player standing wins.
+feels responsive. Every player has 1 life by default (`LIVES` in `ArenaRoom.ts`): concede and your goal collapses. The last
+player standing wins.
 
 ## Running locally
 

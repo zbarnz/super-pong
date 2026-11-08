@@ -17,7 +17,8 @@ import {
 import { GameState, Player } from './GameState.ts';
 
 const MAX_PLAYERS = 12;
-const LIVES = 3;
+/** Goals a player can let in before being knocked out. The engine supports any number. */
+const LIVES = 1;
 const TICK_RATE = 60;
 const PATCH_RATE = 30;
 /** Seconds before the first serve of a match. */
