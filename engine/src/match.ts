@@ -8,23 +8,32 @@
  * The browser test arena and the game server both drive this the same way: feed in inputs and
  * commands, call `tick`, then draw or broadcast the state and react to the returned events.
  * All randomness comes from the seeded state, so the same seed and inputs replay identically.
+ *
+ * Hooks for powerups and game modes, all plain data on the state:
+ *  - `tuning`: every physics number (ball speed and size, paddle length and speed, bumper size…)
+ *  - `players.get(id).paddle`: each paddle's length scale and depth (distance from its goal line)
+ *  - `cornerScale`: per-corner bumper size by `cornerKey` (0 removes that bumper)
+ *  - `obstacles`: extra colliders, e.g. lines drawn on the arena
  */
 import { aiOffset } from './ai';
-import { createArena, finish, goalCount, MIN_PLAYERS, planAdd, planRemove, type Arena, type ArenaChange, type SideKind } from './arena';
-import { easeInOutCubic, shapeAt, type Shape, type Side } from './geometry';
 import {
-	ballSpeedAt,
-	goalEnds,
-	PADDLE_SPEED,
-	paddleFor,
-	paddleTravel,
-	serve,
-	stepBall,
-	worldSides,
-	type Ball,
-	type Paddle
-} from './physics';
+	cornerKey,
+	createArena,
+	finish,
+	goalCount,
+	hasBumper,
+	MIN_PLAYERS,
+	planAdd,
+	planRemove,
+	type Arena,
+	type ArenaChange,
+	type SideKind
+} from './arena';
+import { easeInOutCubic, shapeAt, vertices, type Shape, type Side } from './geometry';
+import { defaultPose, goalEnds, paddleFor, paddleTravel, type GoalEnds, type Paddle, type PaddlePose } from './paddle';
+import { serve, stepBall, worldSides, type Ball, type Collider } from './physics';
 import { nextRandom, randomFn } from './rng';
+import { ballSpeedAt, DEFAULT_TUNING, type Tuning } from './tuning';
 
 export type PlayerId = string | number;
 
@@ -40,17 +49,17 @@ export interface MatchConfig {
 	maxPlayers: number;
 }
 
-export const DEFAULT_MATCH_CONFIG: MatchConfig = {
+export const DEFAULT_MATCH_CONFIG: Readonly<MatchConfig> = Object.freeze({
 	serveDelay: 0.8,
 	morphDuration: 0.9,
 	minPlayers: MIN_PLAYERS,
 	maxPlayers: 12
-};
+});
 
 export interface PlayerState {
 	id: PlayerId;
-	/** Paddle position along its goal, -1..1. Survives the arena changing shape. */
-	offset: number;
+	/** Where the paddle is and how big it is. Survives the arena changing shape. */
+	paddle: PaddlePose;
 	input: LaneInput;
 	/** Driven by the computer instead of `input`. */
 	ai: boolean;
@@ -70,12 +79,17 @@ export interface Morph {
 
 export interface MatchState {
 	config: MatchConfig;
+	tuning: Tuning;
 	/** The settled arena (during a morph: the arena before it). */
 	arena: Arena<PlayerId>;
 	morph?: Morph;
 	/** The shape right now, mid-morph or settled. */
 	shape: Shape;
 	players: Map<PlayerId, PlayerState>;
+	/** Bumper size multiplier by `cornerKey` (missing = 1, 0 = removed). */
+	cornerScale: Map<string, number>;
+	/** Extra colliders added by powerups or game modes. Tag them `{ type: 'obstacle', id }`. */
+	obstacles: Collider[];
 	ball: Ball;
 	/** False while waiting to serve or while the arena changes shape. */
 	ballLive: boolean;
@@ -94,6 +108,7 @@ export type MatchEvent =
 	| { type: 'paddleHit'; player: PlayerId }
 	| { type: 'bumperHit' }
 	| { type: 'wallHit' }
+	| { type: 'obstacleHit'; id: string }
 	| { type: 'goal'; against: PlayerId; lastTouch?: PlayerId }
 	| { type: 'morphStart'; kind: 'add' | 'remove'; player: PlayerId }
 	| { type: 'morphEnd'; kind: 'add' | 'remove'; player: PlayerId };
@@ -102,15 +117,19 @@ export interface CreateMatchOptions {
 	players: { id: PlayerId; ai?: boolean }[];
 	seed?: number;
 	config?: Partial<MatchConfig>;
+	tuning?: Partial<Tuning>;
 }
 
-export function createMatch({ players, seed = 1, config }: CreateMatchOptions): MatchState {
+export function createMatch({ players, seed = 1, config, tuning }: CreateMatchOptions): MatchState {
 	const arena = createArena(players.map((p) => p.id));
 	const state: MatchState = {
 		config: { ...DEFAULT_MATCH_CONFIG, ...config },
+		tuning: { ...DEFAULT_TUNING, ...tuning },
 		arena,
 		shape: arena.shape,
 		players: new Map(),
+		cornerScale: new Map(),
+		obstacles: [],
 		ball: { x: 0, y: 0, vx: 0, vy: 0 },
 		ballLive: false,
 		serveIn: 0,
@@ -118,12 +137,12 @@ export function createMatch({ players, seed = 1, config }: CreateMatchOptions): 
 		rng: seed >>> 0
 	};
 	state.serveIn = state.config.serveDelay;
-	for (const p of players) state.players.set(p.id, newPlayer(p.id, p.ai ?? false));
+	for (const p of players) state.players.set(p.id, newPlayer(state, p.id, p.ai ?? false));
 	return state;
 }
 
-function newPlayer(id: PlayerId, ai: boolean): PlayerState {
-	return { id, offset: 0, input: 0, ai, aim: 0, conceded: 0 };
+function newPlayer(state: MatchState, id: PlayerId, ai: boolean): PlayerState {
+	return { id, paddle: defaultPose(state.tuning), input: 0, ai, aim: 0, conceded: 0 };
 }
 
 // ─── Commands ────────────────────────────────────────────────────────────────
@@ -136,7 +155,7 @@ export function setInput(state: MatchState, id: PlayerId, input: LaneInput): voi
 /** Add a player; their goal grows into the arena. Returns the events, or none if it isn't allowed right now. */
 export function addPlayer(state: MatchState, id: PlayerId, opts: { ai?: boolean } = {}): MatchEvent[] {
 	if (state.morph || state.players.has(id) || goalCount(state.arena) >= state.config.maxPlayers) return [];
-	state.players.set(id, newPlayer(id, opts.ai ?? false));
+	state.players.set(id, newPlayer(state, id, opts.ai ?? false));
 	return startMorph(state, planAdd(state.arena, id, randomFn(state)), 'add', id);
 }
 
@@ -180,7 +199,7 @@ export function tick(state: MatchState, dt: number): MatchEvent[] {
 		if (state.serveIn > 0) return events;
 		const goals = kinds.flatMap((k, i) => (k.type === 'goal' ? [i] : []));
 		const target = goals[Math.floor(nextRandom(state) * goals.length)];
-		serve(state.ball, sides[target], ballSpeedAt(0), randomFn(state));
+		serve(state.ball, sides[target], ballSpeedAt(0, state.tuning), randomFn(state));
 		state.ballLive = true;
 		events.push({ type: 'serve', toward: playerAt(kinds, target)! });
 	}
@@ -188,26 +207,29 @@ export function tick(state: MatchState, dt: number): MatchEvent[] {
 	// The speed-up clock only runs while the ball is in play.
 	state.rallyTime += dt;
 	const result = stepBall(state.ball, dt, {
-		shape: state.shape,
-		kinds,
-		paddles: paddlesFor(state, kinds, sides),
-		speed: ballSpeedAt(state.rallyTime),
+		colliders: buildColliders(state, sides),
+		speed: ballSpeedAt(state.rallyTime, state.tuning),
+		tuning: state.tuning,
 		random: randomFn(state)
 	});
 
-	for (const hit of result.hits) {
-		if (hit.kind === 'paddle') {
-			const id = playerAt(kinds, hit.index)!;
+	for (const tag of result.hits) {
+		if (tag.type === 'paddle') {
+			const id = playerAt(kinds, tag.side)!;
 			state.lastTouch = id;
 			for (const p of state.players.values()) if (p.ai) p.aim = (nextRandom(state) * 2 - 1) * 0.8;
 			events.push({ type: 'paddleHit', player: id });
-		} else {
-			events.push({ type: hit.kind === 'wall' ? 'wallHit' : 'bumperHit' });
+		} else if (tag.type === 'bumper') {
+			events.push({ type: 'bumperHit' });
+		} else if (tag.type === 'wall') {
+			events.push({ type: 'wallHit' });
+		} else if (tag.type === 'obstacle') {
+			events.push({ type: 'obstacleHit', id: tag.id });
 		}
 	}
 
-	if (result.goal !== undefined) {
-		const against = playerAt(kinds, result.goal)!;
+	if (result.goal?.type === 'goal') {
+		const against = playerAt(kinds, result.goal.side)!;
 		const player = state.players.get(against);
 		if (player) player.conceded++;
 		events.push({ type: 'goal', against, lastTouch: state.lastTouch });
@@ -232,19 +254,63 @@ function stepMorph(state: MatchState, dt: number): MatchEvent[] {
 }
 
 function movePaddles(state: MatchState, sides: Side[], dt: number) {
-	state.arena.sides.forEach((kind, i) => {
+	const kinds = state.arena.sides;
+	kinds.forEach((kind, i) => {
 		if (kind.type !== 'goal') return;
 		const player = state.players.get(kind.player);
 		if (!player) return;
-		const ends = goalEnds(state.arena.sides, i);
+		const pose = player.paddle;
+		const ends = endsOf(state, kinds, i);
 		if (player.ai) {
-			player.offset = aiOffset({ side: sides[i], ends, offset: player.offset, ball: state.ball, dt, aim: player.aim });
+			pose.offset = aiOffset({ side: sides[i], ends, pose, ball: state.ball, dt, aim: player.aim, tuning: state.tuning });
 		} else {
-			const travel = paddleTravel(sides[i], ends);
-			const delta = travel > 0 ? (player.input * PADDLE_SPEED * dt) / travel : 0;
-			player.offset = Math.max(-1, Math.min(1, player.offset + delta));
+			const travel = paddleTravel(sides[i], ends, pose, state.tuning);
+			const delta = travel > 0 ? (player.input * state.tuning.paddleSpeed * dt) / travel : 0;
+			pose.offset = Math.max(-1, Math.min(1, pose.offset + delta));
 		}
 	});
+}
+
+/**
+ * Everything the ball can hit right now, in the order it's checked: sides (walls bounce, goal
+ * lines score), bumpers, paddles, then obstacles.
+ */
+export function buildColliders(state: MatchState, sides: Side[] = worldSides(state.shape)): Collider[] {
+	const kinds = state.arena.sides;
+	const colliders: Collider[] = [];
+
+	kinds.forEach((kind, i) => {
+		const side = sides[i];
+		if (kind.type === 'none' || side.length < 1e-6) return;
+		colliders.push({
+			shape: 'halfplane',
+			tag: kind.type === 'wall' ? { type: 'wall', side: i } : { type: 'goal', side: i },
+			point: side.a,
+			normal: side.normal,
+			response: kind.type === 'wall' ? 'reflect' : 'goal'
+		});
+	});
+
+	vertices(state.shape, { x: 0, y: 0 }, 1).forEach((center, v) => {
+		const radius = bumperRadius(state, kinds, v);
+		if (radius > 0) colliders.push({ shape: 'circle', tag: { type: 'bumper', vertex: v }, center, radius });
+	});
+
+	paddlesFor(state, kinds, sides).forEach((p, i) => {
+		if (!p) return;
+		const side = sides[i];
+		colliders.push({
+			shape: 'capsule',
+			tag: { type: 'paddle', side: i },
+			a: p.a,
+			b: p.b,
+			radius: state.tuning.paddleRadius,
+			aim: { center: p.center, half: p.half, normal: side.normal, tangent: side.tangent }
+		});
+	});
+
+	colliders.push(...state.obstacles);
+	return colliders;
 }
 
 // ─── Queries (for rendering and networking) ──────────────────────────────────
@@ -263,15 +329,28 @@ export function sideLooks(state: MatchState): { from: SideKind<PlayerId>[]; to: 
 	return { from: state.morph.change.from, to: state.morph.change.to, t: morphProgress(state) };
 }
 
+/** Bumper radius at vertex `v` of `kinds` (0 if there's no bumper there, or a powerup removed it). */
+export function bumperRadius(state: MatchState, kinds: SideKind<PlayerId>[], v: number): number {
+	if (!hasBumper(kinds, v)) return 0;
+	const key = cornerKey(kinds, v);
+	return state.tuning.bumperRadius * (key === undefined ? 1 : (state.cornerScale.get(key) ?? 1));
+}
+
+/** What's at each end of goal `i` of `kinds`. */
+export function endsOf(state: MatchState, kinds: SideKind<PlayerId>[], i: number): GoalEnds {
+	return goalEnds(kinds, i, (v) => bumperRadius(state, kinds, v));
+}
+
 /** Paddle geometry for each side of `kinds` (undefined for walls and empty sides). */
 export function paddlesFor(
 	state: MatchState,
 	kinds: SideKind<PlayerId>[],
 	sides: Side[] = worldSides(state.shape)
 ): (Paddle | undefined)[] {
-	return kinds.map((k, i) =>
-		k.type === 'goal' ? paddleFor(sides[i], goalEnds(kinds, i), state.players.get(k.player)?.offset ?? 0) : undefined
-	);
+	return kinds.map((k, i) => {
+		const player = k.type === 'goal' ? state.players.get(k.player) : undefined;
+		return player ? paddleFor(sides[i], endsOf(state, kinds, i), player.paddle, state.tuning) : undefined;
+	});
 }
 
 /** Index of `id`'s goal in `kinds`, or -1. */

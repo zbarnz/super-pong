@@ -2,22 +2,17 @@
 	import { onDestroy, onMount } from 'svelte';
 	import {
 		addPlayer,
-		BALL_RADIUS,
-		BALL_SPEED,
 		ballSpeedAt,
-		BUMPER_RADIUS,
+		bumperRadius,
 		createMatch,
 		eliminate,
 		goalCount,
 		goalIndex,
-		hasBumper,
 		MIN_PLAYERS,
-		PADDLE_RADIUS,
 		paddlesFor,
 		setInput,
 		sideLooks,
 		sideMidAngle,
-		SPEEDUP_AFTER,
 		tick,
 		vertices,
 		worldSides,
@@ -141,11 +136,12 @@
 		if (count !== players) players = count;
 		if (busy !== !!match.morph) busy = !!match.morph;
 
-		const left = Math.ceil(SPEEDUP_AFTER - match.rallyTime);
+		const { tuning } = match;
+		const left = Math.ceil(tuning.speedupAfter - match.rallyTime);
 		const text =
 			left > 0
 				? `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`
-				: `Ball speed ×${(ballSpeedAt(match.rallyTime) / BALL_SPEED).toFixed(2)}`;
+				: `Ball speed ×${(ballSpeedAt(match.rallyTime, tuning) / tuning.ballSpeed).toFixed(2)}`;
 		if (text !== clockText) clockText = text;
 		if (speedingUp !== left <= 0) speedingUp = left <= 0;
 	}
@@ -212,7 +208,7 @@
 		// Paddle
 		if (paddle) {
 			ctx.strokeStyle = color;
-			ctx.lineWidth = PADDLE_RADIUS * 2 * px;
+			ctx.lineWidth = match.tuning.paddleRadius * 2 * px;
 			ctx.lineCap = 'round';
 			line(ctx, paddle.a, paddle.b);
 		}
@@ -267,8 +263,7 @@
 
 		// Bumpers between neighbouring goals. They grow or shrink when they appear or disappear.
 		verts.forEach((v, i) => {
-			const presence = (hasBumper(from, i) ? 1 - t : 0) + (hasBumper(to, i) ? t : 0);
-			const r = BUMPER_RADIUS * px * presence;
+			const r = (bumperRadius(match, from, i) * (1 - t) + bumperRadius(match, to, i) * t) * px;
 			if (r <= 0.5) return;
 			const s = toScreen(v);
 			ctx.beginPath();
@@ -285,7 +280,7 @@
 		ctx.globalAlpha = match.ballLive ? 1 : 0.35;
 		ctx.fillStyle = '#ffffff';
 		ctx.beginPath();
-		ctx.arc(b.x, b.y, BALL_RADIUS * px, 0, Math.PI * 2);
+		ctx.arc(b.x, b.y, match.tuning.ballRadius * px, 0, Math.PI * 2);
 		ctx.fill();
 		ctx.globalAlpha = 1;
 	}

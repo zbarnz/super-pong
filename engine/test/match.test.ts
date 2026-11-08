@@ -17,7 +17,7 @@ function snapshot(state: ReturnType<typeof aiMatch>) {
 	return {
 		ball: { ...state.ball },
 		conceded: [...state.players.values()].map((p) => p.conceded),
-		offsets: [...state.players.values()].map((p) => p.offset),
+		offsets: [...state.players.values()].map((p) => p.paddle.offset),
 		rng: state.rng
 	};
 }
@@ -56,12 +56,12 @@ describe('human input', () => {
 		const me = state.players.get('me')!;
 		setInput(state, 'me', 1);
 		tick(state, 0.1);
-		expect(me.offset).toBeGreaterThan(0);
+		expect(me.paddle.offset).toBeGreaterThan(0);
 		run(state, 3);
-		expect(me.offset).toBe(1);
+		expect(me.paddle.offset).toBe(1);
 		setInput(state, 'me', -1);
 		run(state, 6);
-		expect(me.offset).toBe(-1);
+		expect(me.paddle.offset).toBe(-1);
 	});
 });
 
@@ -71,7 +71,7 @@ describe('goals', () => {
 		run(state, state.config.serveDelay + 0.1); // serve
 		const side = worldSides(state.shape)[goalIndex(state.arena.sides, 'a')];
 		// Paddle pushed to one end; ball heading out through the other end of the goal.
-		state.players.get('a')!.offset = -1;
+		state.players.get('a')!.paddle.offset = -1;
 		Object.assign(state.ball, {
 			x: side.mid.x + side.tangent.x * side.length * 0.4 + side.normal.x * 0.1,
 			y: side.mid.y + side.tangent.y * side.length * 0.4 + side.normal.y * 0.1,

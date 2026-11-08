@@ -42,16 +42,11 @@ export const MIN_PLAYERS = 2;
 const WALL: SideKind<never> = { type: 'wall' };
 const NONE: SideKind<never> = { type: 'none' };
 
-/** Bumper radius as a fraction of the arena's circumradius. */
-export const BUMPER_RADIUS = 0.031;
-
 /**
- * Whether vertex `v` (between side v-1 and side v) has a round bumper. Bumpers sit between two
- * goals, so a ball aimed into the gap between two players hits it. The pong court's corners join
- * goals to walls, so it has none. Collapsing ('none') sides are skipped, so a bumper follows its
- * corner as the side between two corners shrinks away.
+ * The two real sides meeting at vertex `v` (between side v-1 and side v). Collapsing ('none')
+ * sides are skipped, so a corner keeps its identity as the side between two corners shrinks away.
  */
-export function hasBumper<P>(sides: SideKind<P>[], v: number): boolean {
+function cornerSides<P>(sides: SideKind<P>[], v: number): [SideKind<P> | undefined, SideKind<P> | undefined] {
 	const n = sides.length;
 	let before: SideKind<P> | undefined;
 	let after: SideKind<P> | undefined;
@@ -63,7 +58,27 @@ export function hasBumper<P>(sides: SideKind<P>[], v: number): boolean {
 		const s = sides[(v + i) % n];
 		if (s.type !== 'none') after = s;
 	}
+	return [before, after];
+}
+
+/**
+ * Whether vertex `v` gets a round bumper. Bumpers sit between two goals, so a ball aimed into the
+ * gap between two players hits it. The pong court's corners join goals to walls, so it has none.
+ * (Size, or whether a powerup has removed it, is up to the match: see `bumperRadius` in match.ts.)
+ */
+export function hasBumper<P>(sides: SideKind<P>[], v: number): boolean {
+	const [before, after] = cornerSides(sides, v);
 	return before?.type === 'goal' && after?.type === 'goal';
+}
+
+/**
+ * Stable name for the bumper corner at vertex `v`: the two players it sits between, e.g. "3|7".
+ * It survives the arena changing shape, so a powerup can target "the corner between 3 and 7".
+ * Undefined for corners without a bumper.
+ */
+export function cornerKey<P>(sides: SideKind<P>[], v: number): string | undefined {
+	const [before, after] = cornerSides(sides, v);
+	return before?.type === 'goal' && after?.type === 'goal' ? `${before.player}|${after.player}` : undefined;
 }
 
 export function goalCount<P>(arena: Arena<P>): number {

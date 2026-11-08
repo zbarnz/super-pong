@@ -40,5 +40,5 @@ The game works without the database. Only saving users needs Postgres.
   (default `postgres://admin:password@localhost:5435/superpong`)
 - `game-server`: `PORT` (default `2567`). Its rectangle-only physics in `game-server/src/constants.ts` is being replaced
   by the engine.
-- Arena gameplay tuning (ball speed, paddle and bumper sizes) lives at the top of `engine/src/physics.ts` and
-  `engine/src/arena.ts`.
+- Arena gameplay tuning (ball speed and size, paddle and bumper sizes, AI speed) is `DEFAULT_TUNING` in
+  `engine/src/tuning.ts`. Each match carries its own copy, so powerups and game modes can change it per match.

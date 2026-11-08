@@ -2,13 +2,14 @@
  * Computer opponents.
  */
 import type { Side } from './geometry';
-import { PADDLE_FRACTION, PADDLE_SPEED, paddleTravel, type Ball, type GoalEnds } from './physics';
+import { paddleHalf, paddleTravel, type GoalEnds, type PaddlePose } from './paddle';
+import type { Ball } from './physics';
+import { DEFAULT_TUNING, type Tuning } from './tuning';
 
 export interface AiInput {
 	side: Side;
 	ends: GoalEnds;
-	/** Current paddle position along the goal, -1..1. */
-	offset: number;
+	pose: PaddlePose;
 	ball: Ball;
 	dt: number;
 	/**
@@ -17,21 +18,20 @@ export interface AiInput {
 	 * random aim after every paddle hit.
 	 */
 	aim?: number;
-	/** Fraction of full paddle speed it moves at. Below 1 so a human can beat it. */
-	skill?: number;
+	tuning?: Tuning;
 }
 
 /**
  * When the ball is heading toward this goal, slide toward where it is along the goal; otherwise
- * drift back to the middle. Returns the new paddle offset.
+ * drift back to the middle. Moves at `tuning.aiSkill` of full paddle speed. Returns the new offset.
  */
-export function aiOffset({ side, ends, offset, ball, dt, aim = 0, skill = 0.7 }: AiInput): number {
-	const travel = paddleTravel(side, ends);
+export function aiOffset({ side, ends, pose, ball, dt, aim = 0, tuning = DEFAULT_TUNING }: AiInput): number {
+	const travel = paddleTravel(side, ends, pose, tuning);
 	if (travel < 1e-6) return 0;
 	const incoming = ball.vx * side.normal.x + ball.vy * side.normal.y < 0;
-	const half = (side.length * PADDLE_FRACTION) / 2;
+	const half = paddleHalf(side, pose, tuning);
 	const ballAlong = (ball.x - side.mid.x) * side.tangent.x + (ball.y - side.mid.y) * side.tangent.y;
 	const target = incoming ? Math.max(-1, Math.min(1, (ballAlong - aim * half) / travel)) : 0;
-	const maxStep = (PADDLE_SPEED * skill * dt) / travel;
-	return offset + Math.max(-maxStep, Math.min(maxStep, target - offset));
+	const maxStep = (tuning.paddleSpeed * tuning.aiSkill * dt) / travel;
+	return pose.offset + Math.max(-maxStep, Math.min(maxStep, target - pose.offset));
 }
