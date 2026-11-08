@@ -1,140 +1,210 @@
-<script lang='ts'>
-  let userName = '';
-  let lobbyCode = '';
-  let inputUserNameValue = ''; // local variable for the input field
+<script lang="ts">
+	import { onMount } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { createLobby, quickMatch, getSavedName, saveName } from '$lib/game/client';
 
-  // Function to handle user form submission
-  const handleSubmit = (event: Event) => {
-    event.preventDefault(); // Prevent the default form submission behavior
-    userName = inputUserNameValue; // Update userName when the form is submitted
-    inputUserNameValue = ''
-    console.log(`Creating user: ${userName}`);
-    // Add Socket.IO or API call to create a user
-  };
+	let userName = '';
+	let inputUserNameValue = '';
+	let lobbyCode = '';
+	let busy = false;
+	let message = '';
 
-  const createLobby = () => {
-    console.log('Creating new lobby...');
-    // Add Socket.IO or API call to create a new lobby
-  };
+	onMount(() => {
+		userName = getSavedName();
+	});
 
-  const joinLobby = () => {
-    console.log(`Joining lobby with code: ${lobbyCode}`);
-    // Add Socket.IO or API call to join a lobby
-  };
+	const handleSubmit = async (event: Event) => {
+		event.preventDefault();
+		const name = inputUserNameValue.trim();
+		if (!name) return;
+
+		userName = name;
+		saveName(name);
+		inputUserNameValue = '';
+		message = '';
+
+		try {
+			const res = await fetch('/api/users', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ userName: name })
+			});
+			if (!res.ok) throw new Error((await res.json().catch(() => null))?.message ?? res.statusText);
+		} catch (err) {
+			// Playing doesn't need the database, so keep the local name and just warn.
+			message = `Couldn't save user to the database (${(err as Error).message}). You can still play.`;
+		}
+	};
+
+	async function enter(action: () => Promise<string>) {
+		busy = true;
+		message = '';
+		try {
+			const code = await action();
+			await goto(`/game/${code}`);
+		} catch (err) {
+			message = `Couldn't reach the game server: ${(err as Error).message}`;
+		} finally {
+			busy = false;
+		}
+	}
+
+	const joinLobby = () => {
+		const code = lobbyCode.trim().toUpperCase();
+		if (code) goto(`/game/${code}`);
+	};
 </script>
 
 <main>
-  <header>
-    <h1>SUPER PONG</h1>
-    <h2>Username: {userName}</h2>
-    <form on:submit={handleSubmit} class="user-input-section">
-      <input type="text" bind:value={inputUserNameValue} placeholder="Enter your name" />
-      <button type="submit">Create User</button>   
-    </form>
-  </header>
+	<header>
+		<h1>SUPER PONG</h1>
+		<h2>Username: {userName || '—'}</h2>
+		<form on:submit={handleSubmit} class="user-input-section">
+			<input type="text" bind:value={inputUserNameValue} placeholder="Enter your name" maxlength="20" />
+			<button type="submit">Create User</button>
+		</form>
+	</header>
 
-  <section class="game-section">
-    <!-- Create Lobby Section -->
-    <div class="lobby-section">
-      <h2>Create New Lobby</h2>
-      <button class="create-lobby">Create Lobby</button>
-    </div>
+	{#if message}<p class="message">{message}</p>{/if}
 
-    <!-- Join Lobby Section -->
-    <div class="lobby-section">
-      <h2>Join Lobby</h2>
-      <input type="text" placeholder="Enter lobby code" />
-      <button class="join-lobby">Join Lobby</button>
-    </div>
-  </section>
+	<section class="game-section">
+		<div class="lobby-section">
+			<h2>Quick Match</h2>
+			<button class="quick-match" disabled={busy} on:click={() => enter(quickMatch)}>Find Game</button>
+		</div>
+
+		<div class="lobby-section">
+			<h2>Create New Lobby</h2>
+			<button class="create-lobby" disabled={busy} on:click={() => enter(createLobby)}>Create Lobby</button>
+		</div>
+
+		<form class="lobby-section" on:submit|preventDefault={joinLobby}>
+			<h2>Join Lobby</h2>
+			<input type="text" bind:value={lobbyCode} placeholder="Enter lobby code" maxlength="8" />
+			<button type="submit" class="join-lobby" disabled={busy}>Join Lobby</button>
+		</form>
+
+		<div class="lobby-section">
+			<h2>Arena Lab</h2>
+			<button class="test-arena" on:click={() => goto('/arena')}>Test Arena</button>
+		</div>
+	</section>
 </main>
 
 <style>
-  main {
-    font-family: 'Arial', sans-serif;
-    color: var(--text-color);
-    background-color: var(--background-color);
-    text-align: center;
-    padding: 20px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    margin: 0;
-  }
+	main {
+		font-family: 'Arial', sans-serif;
+		color: var(--text-color);
+		background-color: var(--background-color);
+		text-align: center;
+		padding: 20px;
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		margin: 0;
+	}
 
-  header {
-    width: 100%;
-    padding: 10px;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-  }
+	header {
+		width: 100%;
+		padding: 10px;
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: space-between;
+		align-items: center;
+		gap: 10px;
+	}
 
-  .user-input-section {
-    display: flex;
-    align-items: center;
-  }
+	.user-input-section {
+		display: flex;
+		align-items: center;
+	}
 
-  .user-input-section button {
-    color: #FFF;
-    background-color: var(--tertiary-color);
-  }
+	.user-input-section button {
+		color: #fff;
+		background-color: var(--tertiary-color);
+	}
 
+	.message {
+		color: #ffcc66;
+		max-width: 600px;
+	}
 
-  .game-section {
-    margin-top: 50px;
-    animation: fadeIn 2s;
-  }
+	.game-section {
+		margin-top: 50px;
+		animation: fadeIn 2s;
+	}
 
-  @keyframes fadeIn {
-    from { opacity: 0; }
-    to { opacity: 1; }
-  }
+	@keyframes fadeIn {
+		from {
+			opacity: 0;
+		}
+		to {
+			opacity: 1;
+		}
+	}
 
-  .lobby-section {
-    margin: 20px;
-  }
+	.lobby-section {
+		margin: 20px;
+	}
 
-  input, button {
-    margin: 5px;
-    padding: 10px;
-    border: none;
-    border-radius: 4px;
-    transition: background-color 0.3s;
-  }
+	input,
+	button {
+		margin: 5px;
+		padding: 10px;
+		border: none;
+		border-radius: 4px;
+		transition: background-color 0.3s;
+	}
 
-  input {
-    background-color: #fff;
-    color: #000;
-  }
+	input {
+		background-color: #fff;
+		color: #000;
+		text-transform: uppercase;
+	}
 
-  button {
-    color: var(--text-color);
-    cursor: pointer;
-  }
+	.user-input-section input {
+		text-transform: none;
+	}
 
-  .create-lobby {
-    background-color: var(--primary-color);
-  }
+	button {
+		color: var(--text-color);
+		cursor: pointer;
+	}
 
-  .create-lobby:hover {
-    background-color: var(--button-hover-color);
-  }
+	button:disabled {
+		opacity: 0.5;
+		cursor: wait;
+	}
 
-  .join-lobby {
-    background-color: var(--secondary-color);
-  }
+	.quick-match {
+		background-color: var(--tertiary-color);
+	}
 
-  .join-lobby:hover {
-    background-color: var(--button-hover-color);
-  }
+	.create-lobby {
+		background-color: var(--primary-color);
+	}
 
-  h1 {
-    color: var(--primary-color);
-    text-shadow: 2px 2px var(--secondary-color);
-  }
+	.join-lobby {
+		background-color: var(--secondary-color);
+	}
 
-  h2 {
-    margin: 10px 0;
-  }
+	.test-arena {
+		background-color: #3a3f4b;
+	}
+
+	.test-arena:hover:enabled,
+	.quick-match:hover:enabled,
+	.create-lobby:hover:enabled,
+	.join-lobby:hover:enabled {
+		background-color: var(--button-hover-color);
+	}
+
+	h1 {
+		color: var(--primary-color);
+		text-shadow: 2px 2px var(--secondary-color);
+	}
+
+	h2 {
+		margin: 10px 0;
+	}
 </style>
