@@ -1,23 +1,24 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
+	import { easeInOutCubic, shapeAt, sides, vertices, type Shape, type Side } from '$lib/arena/geometry';
 	import {
-		addSideTransition,
-		easeInOutCubic,
-		regularShape,
-		removeSideTransition,
-		settle,
-		shapeAt,
-		sides,
-		vertices,
-		type Shape,
-		type Transition
-	} from '$lib/arena/geometry';
+		MIN_PLAYERS,
+		createArena,
+		finish,
+		goalCount,
+		planAdd,
+		planRemove,
+		type Arena,
+		type ArenaChange,
+		type SideKind
+	} from '$lib/arena/arena';
 
-	const MIN_SIDES = 3;
-	const MAX_SIDES = 12;
+	const MAX_PLAYERS = 12;
+	const START_PLAYERS = 4;
 	const ANIMATION_MS = 900;
-	/** Paddle length as a fraction of its side. */
+	/** Paddle length as a fraction of its goal. */
 	const PADDLE_FRACTION = 0.28;
+	const WALL_COLOR = '#9aa0ad';
 
 	interface Player {
 		id: number;
@@ -31,11 +32,15 @@
 		return { id, color: `hsl(${(id * 137.508) % 360} 75% 58%)` };
 	}
 
-	let shape: Shape = regularShape(4);
-	let players: Player[] = Array.from({ length: 4 }, newPlayer);
+	function freshArena(): Arena<Player> {
+		nextId = 0;
+		return createArena(Array.from({ length: START_PLAYERS }, newPlayer));
+	}
 
-	/** Active animation, if any. `kind` decides what happens to `players` when it finishes. */
-	let anim: { tr: Transition; start: number; kind: 'add' | 'remove' } | undefined;
+	let arena = freshArena();
+	let anim: { change: ArenaChange<Player>; start: number } | undefined;
+	/** Shape currently on screen (mid-animation or settled). */
+	let shape: Shape = arena.shape;
 
 	let container: HTMLDivElement;
 	let canvas: HTMLCanvasElement;
@@ -43,49 +48,96 @@
 	let rafId = 0;
 	let resizeObserver: ResizeObserver | undefined;
 
-	$: count = players.length;
+	$: players = goalCount(arena);
 	$: busy = anim !== undefined;
 
+	function begin(change: ArenaChange<Player> | undefined) {
+		if (!change) return;
+		shape = change.start;
+		anim = { change, start: performance.now() };
+	}
+
 	function removeSide(index: number) {
-		if (busy || players.length <= MIN_SIDES) return;
-		anim = { tr: removeSideTransition(shape, index), start: performance.now(), kind: 'remove' };
+		if (!busy) begin(planRemove(arena, index));
 	}
 
-	function removeRandomSide() {
-		removeSide(Math.floor(Math.random() * players.length));
+	function removeRandomPlayer() {
+		const goals = arena.sides.flatMap((s, i) => (s.type === 'goal' ? [i] : []));
+		removeSide(goals[Math.floor(Math.random() * goals.length)]);
 	}
 
-	function addSide() {
-		if (busy || players.length >= MAX_SIDES) return;
-		const index = Math.floor(Math.random() * (players.length + 1));
-		const { start, transition } = addSideTransition(shape, index);
-		players = [...players.slice(0, index), newPlayer(), ...players.slice(index)];
-		shape = start;
-		anim = { tr: transition, start: performance.now(), kind: 'add' };
+	function addPlayer() {
+		if (!busy && players < MAX_PLAYERS) begin(planAdd(arena, newPlayer()));
 	}
 
 	function reset() {
 		anim = undefined;
-		shape = regularShape(4);
-		nextId = 0;
-		players = Array.from({ length: 4 }, newPlayer);
+		arena = freshArena();
+		shape = arena.shape;
 	}
 
-	/** Advance any running animation. Returns progress (0..1) for drawing effects. */
+	/** Advance any running animation. Returns eased progress (0..1). */
 	function step(now: number): number {
 		if (!anim) return 1;
 		const raw = Math.min(1, (now - anim.start) / ANIMATION_MS);
 		const t = easeInOutCubic(raw);
-		shape = shapeAt(anim.tr, t);
+		shape = shapeAt(anim.change.transition, t);
 		if (raw >= 1) {
-			if (anim.kind === 'remove') {
-				const gone = anim.tr.anchor;
-				players = players.filter((_, i) => i !== gone);
-				shape = settle(shape);
-			}
+			arena = finish(anim.change);
+			shape = arena.shape;
 			anim = undefined;
 		}
 		return t;
+	}
+
+	function sameLook(a: SideKind<Player>, b: SideKind<Player>) {
+		return a.type === b.type && (a.type !== 'goal' || (b.type === 'goal' && a.player === b.player));
+	}
+
+	function drawSide(ctx: CanvasRenderingContext2D, side: Side, kind: SideKind<Player>, alpha: number, scale: number) {
+		if (kind.type === 'none' || alpha <= 0) return;
+		ctx.globalAlpha = alpha;
+
+		if (kind.type === 'wall') {
+			ctx.strokeStyle = WALL_COLOR;
+			ctx.lineWidth = 6 * scale;
+			ctx.lineCap = 'butt';
+			ctx.beginPath();
+			ctx.moveTo(side.a.x, side.a.y);
+			ctx.lineTo(side.b.x, side.b.y);
+			ctx.stroke();
+			return;
+		}
+
+		const { color, id } = kind.player;
+
+		// Goal line
+		ctx.strokeStyle = color;
+		ctx.lineWidth = 4 * scale;
+		ctx.lineCap = 'butt';
+		ctx.beginPath();
+		ctx.moveTo(side.a.x, side.a.y);
+		ctx.lineTo(side.b.x, side.b.y);
+		ctx.stroke();
+
+		// Paddle, guarding the middle of the goal
+		const inset = 18 * scale;
+		const half = (side.length * PADDLE_FRACTION) / 2;
+		const px = side.mid.x + side.normal.x * inset;
+		const py = side.mid.y + side.normal.y * inset;
+		ctx.lineWidth = 10 * scale;
+		ctx.lineCap = 'round';
+		ctx.beginPath();
+		ctx.moveTo(px - side.tangent.x * half, py - side.tangent.y * half);
+		ctx.lineTo(px + side.tangent.x * half, py + side.tangent.y * half);
+		ctx.stroke();
+
+		// Player label just outside the goal
+		ctx.fillStyle = color;
+		ctx.font = `bold ${14 * scale}px Arial, sans-serif`;
+		ctx.textAlign = 'center';
+		ctx.textBaseline = 'middle';
+		ctx.fillText(`P${id + 1}`, side.mid.x - side.normal.x * 22 * scale, side.mid.y - side.normal.y * 22 * scale);
 	}
 
 	function draw(now: number) {
@@ -105,7 +157,6 @@
 		const radius = size * 0.4;
 		const scale = size / 600; // keep line widths proportional to the canvas
 		const verts = vertices(shape, center, radius);
-		const sideList = sides(shape, center, radius);
 
 		// Arena floor
 		ctx.beginPath();
@@ -114,46 +165,21 @@
 		ctx.fillStyle = '#1b1e24';
 		ctx.fill();
 
-		sideList.forEach((side, i) => {
-			const player = players[i];
-			if (!player) return;
-			const animating = anim && anim.tr.anchor === i;
-			// The side being removed fades out; a new side fades in.
-			const alpha = animating ? (anim!.kind === 'remove' ? 1 - t : t) : 1;
-			ctx.globalAlpha = alpha;
-
-			// Goal line
-			ctx.strokeStyle = player.color;
-			ctx.lineWidth = 4 * scale;
-			ctx.lineCap = 'butt';
-			ctx.beginPath();
-			ctx.moveTo(side.a.x, side.a.y);
-			ctx.lineTo(side.b.x, side.b.y);
-			ctx.stroke();
-
-			// Paddle, guarding the middle of the goal
-			const inset = 18 * scale;
-			const half = (side.length * PADDLE_FRACTION) / 2;
-			const px = side.mid.x + side.normal.x * inset;
-			const py = side.mid.y + side.normal.y * inset;
-			ctx.lineWidth = 10 * scale;
-			ctx.lineCap = 'round';
-			ctx.beginPath();
-			ctx.moveTo(px - side.tangent.x * half, py - side.tangent.y * half);
-			ctx.lineTo(px + side.tangent.x * half, py + side.tangent.y * half);
-			ctx.stroke();
-
-			// Player label just outside the goal
-			ctx.fillStyle = player.color;
-			ctx.font = `bold ${14 * scale}px Arial, sans-serif`;
-			ctx.textAlign = 'center';
-			ctx.textBaseline = 'middle';
-			ctx.fillText(`P${player.id + 1}`, side.mid.x - side.normal.x * 22 * scale, side.mid.y - side.normal.y * 22 * scale);
+		// Sides: mid-animation, each side cross-fades from how it looked to how it will look.
+		const from = anim?.change.from ?? arena.sides;
+		const to = anim?.change.to ?? arena.sides;
+		sides(shape, center, radius).forEach((side, i) => {
+			if (sameLook(from[i], to[i])) {
+				drawSide(ctx, side, to[i], 1, scale);
+			} else {
+				drawSide(ctx, side, from[i], 1 - t, scale);
+				drawSide(ctx, side, to[i], t, scale);
+			}
 		});
 		ctx.globalAlpha = 1;
 
 		// Corner posts
-		ctx.fillStyle = '#9aa0ad';
+		ctx.fillStyle = WALL_COLOR;
 		for (const v of verts) {
 			ctx.beginPath();
 			ctx.arc(v.x, v.y, 5 * scale, 0, Math.PI * 2);
@@ -165,10 +191,9 @@
 	function onClick(e: MouseEvent) {
 		const rect = canvas.getBoundingClientRect();
 		const p = { x: ((e.clientX - rect.left) / rect.width) * size, y: ((e.clientY - rect.top) / rect.height) * size };
-		const center = { x: size / 2, y: size / 2 };
 		let best = -1;
 		let bestDist = Infinity;
-		sides(shape, center, size * 0.4).forEach((s, i) => {
+		sides(shape, { x: size / 2, y: size / 2 }, size * 0.4).forEach((s, i) => {
 			const d = distanceToSegment(p, s.a, s.b);
 			if (d < bestDist) {
 				bestDist = d;
@@ -204,12 +229,12 @@
 	<div class="topbar">
 		<a href="/" class="back">← Home</a>
 		<h1>Test Arena</h1>
-		<span class="count">{count} sides</span>
+		<span class="count">{players} players</span>
 	</div>
 
 	<div class="controls">
-		<button class="add" on:click={addSide} disabled={busy || count >= MAX_SIDES}>+ Add side</button>
-		<button class="remove" on:click={removeRandomSide} disabled={busy || count <= MIN_SIDES}>− Remove side</button>
+		<button class="add" on:click={addPlayer} disabled={busy || players >= MAX_PLAYERS}>+ Add side</button>
+		<button class="remove" on:click={removeRandomPlayer} disabled={busy || players <= MIN_PLAYERS}>− Remove side</button>
 		<button class="reset" on:click={reset}>Reset</button>
 	</div>
 
@@ -218,7 +243,9 @@
 		<canvas bind:this={canvas} style="width: {size}px; height: {size}px" on:click={onClick} />
 	</div>
 
-	<p class="hint">Click a goal to eliminate that player. {MIN_SIDES}–{MAX_SIDES} sides.</p>
+	<p class="hint">
+		Click a goal to eliminate that player. With 2 players left the arena becomes a classic pong court.
+	</p>
 </main>
 
 <style>
