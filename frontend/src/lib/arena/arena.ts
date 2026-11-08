@@ -42,6 +42,30 @@ export const MIN_PLAYERS = 2;
 const WALL: SideKind<never> = { type: 'wall' };
 const NONE: SideKind<never> = { type: 'none' };
 
+/** Bumper radius as a fraction of the arena's circumradius. */
+export const BUMPER_RADIUS = 0.05;
+
+/**
+ * Whether vertex `v` (between side v-1 and side v) has a round bumper. Bumpers sit between two
+ * goals, so a ball aimed into the gap between two players hits it. The pong court's corners join
+ * goals to walls, so it has none. Collapsing ('none') sides are skipped, so a bumper follows its
+ * corner as the side between two corners shrinks away.
+ */
+export function hasBumper<P>(sides: SideKind<P>[], v: number): boolean {
+	const n = sides.length;
+	let before: SideKind<P> | undefined;
+	let after: SideKind<P> | undefined;
+	for (let i = 1; i <= n && !before; i++) {
+		const s = sides[(v - i + n) % n];
+		if (s.type !== 'none') before = s;
+	}
+	for (let i = 0; i < n && !after; i++) {
+		const s = sides[(v + i) % n];
+		if (s.type !== 'none') after = s;
+	}
+	return before?.type === 'goal' && after?.type === 'goal';
+}
+
 export function goalCount<P>(arena: Arena<P>): number {
 	return arena.sides.filter((s) => s.type === 'goal').length;
 }

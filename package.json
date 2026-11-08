@@ -1,0 +1,12 @@
+{
+  "name": "superpong",
+  "private": true,
+  "scripts": {
+    "setup": "npm install && npm --prefix frontend install && npm --prefix game-server install",
+    "db": "docker compose up -d",
+    "dev": "concurrently -n web,game -c magenta,green \"npm --prefix frontend run dev\" \"npm --prefix game-server run dev\""
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0"
+  }
+}

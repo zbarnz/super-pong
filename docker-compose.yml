@@ -1,0 +1,14 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: superpong
+    ports:
+      - "5435:5432"
+    volumes:
+      - superpong-db:/var/lib/postgresql/data
+
+volumes:
+  superpong-db:

@@ -2,7 +2,9 @@
 	import { onDestroy, onMount } from 'svelte';
 	import { easeInOutCubic, shapeAt, sides, vertices, type Shape, type Side } from '$lib/arena/geometry';
 	import {
+		BUMPER_RADIUS,
 		MIN_PLAYERS,
+		hasBumper,
 		createArena,
 		finish,
 		goalCount,
@@ -19,6 +21,7 @@
 	/** Paddle length as a fraction of its goal. */
 	const PADDLE_FRACTION = 0.28;
 	const WALL_COLOR = '#9aa0ad';
+	const BUMPER_COLOR = '#d8dce4';
 
 	interface Player {
 		id: number;
@@ -178,13 +181,19 @@
 		});
 		ctx.globalAlpha = 1;
 
-		// Corner posts
-		ctx.fillStyle = WALL_COLOR;
-		for (const v of verts) {
+		// Bumpers between neighbouring goals. They grow or shrink when they appear or disappear.
+		verts.forEach((v, i) => {
+			const presence = (hasBumper(from, i) ? 1 - t : 0) + (hasBumper(to, i) ? t : 0);
+			const r = BUMPER_RADIUS * radius * presence;
+			if (r <= 0.5) return;
 			ctx.beginPath();
-			ctx.arc(v.x, v.y, 5 * scale, 0, Math.PI * 2);
+			ctx.arc(v.x, v.y, r, 0, Math.PI * 2);
+			ctx.fillStyle = BUMPER_COLOR;
 			ctx.fill();
-		}
+			ctx.lineWidth = 2 * scale;
+			ctx.strokeStyle = WALL_COLOR;
+			ctx.stroke();
+		});
 	}
 
 	/** Click a goal to eliminate that player. */
