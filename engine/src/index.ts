@@ -6,3 +6,4 @@ export * from './physics';
 export * from './ai';
 export * from './rng';
 export * from './match';
+export * from './view';

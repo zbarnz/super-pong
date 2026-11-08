@@ -1,0 +1,213 @@
+/**
+ * Canvas drawing for the arena, shared by the test arena and the online game.
+ * Everything geometric comes from the engine's `ArenaView`; this only decides how it looks.
+ */
+import type { ArenaView, LaneInput, Point, Side, SideKind } from '@superpong/engine';
+
+const FLOOR_COLOR = '#1b1e24';
+const WALL_COLOR = '#9aa0ad';
+const BUMPER_COLOR = '#d8dce4';
+/** World units → pixels: the arena's circumradius fills 40% of the canvas. */
+const RADIUS_FRACTION = 0.4;
+/** Line widths below are designed for a 240px circumradius and scale from there. */
+const DESIGN_RADIUS_PX = 240;
+
+/** Golden-angle hue steps keep neighbouring players' colors far apart. */
+export function playerColor(index: number): string {
+	return `hsl(${(index * 137.508) % 360} 75% 58%)`;
+}
+
+/** Maps world coordinates (unit circle at the origin) to canvas pixels, rotated by `rotation`. */
+export class Camera {
+	constructor(
+		public size: number,
+		public rotation = 0
+	) {}
+
+	/** Pixels per world unit. */
+	get scale(): number {
+		return this.size * RADIUS_FRACTION;
+	}
+
+	toScreen(p: Point): Point {
+		const c = Math.cos(this.rotation);
+		const s = Math.sin(this.rotation);
+		return {
+			x: this.size / 2 + (p.x * c - p.y * s) * this.scale,
+			y: this.size / 2 + (p.x * s + p.y * c) * this.scale
+		};
+	}
+
+	/** Rotate so `side` sits on the left of the screen (its midpoint angle maps to π). */
+	faceLeft(side: Side) {
+		this.rotation = Math.PI - Math.atan2(side.mid.y, side.mid.x);
+	}
+
+	/**
+	 * Turn a screen direction (-1 = up, 1 = down) into a direction along `side`, given the current
+	 * rotation. Your goal sits on the left, so up/down on screen slides your paddle along it.
+	 */
+	laneInput(side: Side, screen: -1 | 0 | 1): LaneInput {
+		if (screen === 0) return 0;
+		const upX = -Math.sin(this.rotation);
+		const upY = -Math.cos(this.rotation);
+		const upAlongGoal = Math.sign(side.tangent.x * upX + side.tangent.y * upY) || 1;
+		return (-screen * upAlongGoal) as LaneInput;
+	}
+
+	/** Index of the side nearest a canvas point, if within `maxPx`. */
+	sideAt(view: ArenaView<unknown>, p: Point, maxPx = 40 * (this.size / 600)): number {
+		let best = -1;
+		let bestDist = Infinity;
+		view.sides.forEach((s, i) => {
+			const d = distanceToSegment(p, this.toScreen(s.a), this.toScreen(s.b));
+			if (d < bestDist) {
+				bestDist = d;
+				best = i;
+			}
+		});
+		return bestDist <= maxPx ? best : -1;
+	}
+}
+
+export interface DrawOptions<P> {
+	ctx: CanvasRenderingContext2D;
+	camera: Camera;
+	view: ArenaView<P>;
+	ball: Point;
+	/** Dims the ball while it waits to be served. */
+	ballLive: boolean;
+	color: (id: P) => string;
+	label: (id: P) => string;
+	/** Goal currently flashing white (just scored on). */
+	flashing?: (id: P) => boolean;
+}
+
+/** Clear the canvas and draw the arena, paddles, bumpers and ball. */
+export function drawArena<P>(opts: DrawOptions<P>) {
+	const { ctx, camera, view, ball, ballLive } = opts;
+	const px = camera.scale;
+	const k = px / DESIGN_RADIUS_PX;
+
+	ctx.clearRect(0, 0, camera.size, camera.size);
+
+	// Floor
+	ctx.beginPath();
+	view.vertices.map((v) => camera.toScreen(v)).forEach((v, i) => (i ? ctx.lineTo(v.x, v.y) : ctx.moveTo(v.x, v.y)));
+	ctx.closePath();
+	ctx.fillStyle = FLOOR_COLOR;
+	ctx.fill();
+
+	// Sides: mid-morph, each side cross-fades from how it looked to how it will look.
+	view.sides.forEach((side, i) => {
+		const from = view.from[i];
+		const to = view.to[i];
+		if (sameLook(from, to)) {
+			drawSide(opts, side, to, view.paddlesTo[i], 1, k);
+		} else {
+			drawSide(opts, side, from, view.paddlesFrom[i], 1 - view.t, k);
+			drawSide(opts, side, to, view.paddlesTo[i], view.t, k);
+		}
+	});
+	ctx.globalAlpha = 1;
+
+	// Bumpers (radius already cross-faded by the view, so they grow and shrink smoothly)
+	view.vertices.forEach((v, i) => {
+		const r = view.bumpers[i] * px;
+		if (r <= 0.5) return;
+		const s = camera.toScreen(v);
+		ctx.beginPath();
+		ctx.arc(s.x, s.y, r, 0, Math.PI * 2);
+		ctx.fillStyle = BUMPER_COLOR;
+		ctx.fill();
+		ctx.lineWidth = 2 * k;
+		ctx.strokeStyle = WALL_COLOR;
+		ctx.stroke();
+	});
+
+	// Ball
+	const b = camera.toScreen(ball);
+	ctx.globalAlpha = ballLive ? 1 : 0.35;
+	ctx.fillStyle = '#ffffff';
+	ctx.beginPath();
+	ctx.arc(b.x, b.y, view.tuning.ballRadius * px, 0, Math.PI * 2);
+	ctx.fill();
+	ctx.globalAlpha = 1;
+}
+
+function drawSide<P>(
+	opts: DrawOptions<P>,
+	side: Side,
+	kind: SideKind<P>,
+	paddle: { a: Point; b: Point } | undefined,
+	alpha: number,
+	k: number
+) {
+	const { ctx, camera, view } = opts;
+	if (kind.type === 'none' || alpha <= 0) return;
+	ctx.globalAlpha = alpha;
+	ctx.lineCap = 'butt';
+
+	if (kind.type === 'wall') {
+		ctx.strokeStyle = WALL_COLOR;
+		ctx.lineWidth = 6 * k;
+		line(ctx, camera, side.a, side.b);
+		return;
+	}
+
+	const id = kind.player;
+	const color = opts.color(id);
+	const flashing = opts.flashing?.(id) ?? false;
+
+	// Goal line (flashes white when scored on)
+	ctx.strokeStyle = flashing ? '#ffffff' : color;
+	ctx.lineWidth = (flashing ? 10 : 4) * k;
+	line(ctx, camera, side.a, side.b);
+
+	// Paddle
+	if (paddle) {
+		ctx.strokeStyle = color;
+		ctx.lineWidth = view.tuning.paddleRadius * 2 * camera.scale;
+		ctx.lineCap = 'round';
+		line(ctx, camera, paddle.a, paddle.b);
+	}
+
+	// Label just outside the goal
+	const at = camera.toScreen({ x: side.mid.x - side.normal.x * 0.09, y: side.mid.y - side.normal.y * 0.09 });
+	ctx.fillStyle = color;
+	ctx.font = `bold ${Math.max(11, 14 * k)}px Arial, sans-serif`;
+	ctx.textAlign = 'center';
+	ctx.textBaseline = 'middle';
+	ctx.fillText(opts.label(id), at.x, at.y);
+}
+
+function sameLook<P>(a: SideKind<P>, b: SideKind<P>) {
+	return a.type === b.type && (a.type !== 'goal' || (b.type === 'goal' && a.player === b.player));
+}
+
+function line(ctx: CanvasRenderingContext2D, camera: Camera, a: Point, b: Point) {
+	const sa = camera.toScreen(a);
+	const sb = camera.toScreen(b);
+	ctx.beginPath();
+	ctx.moveTo(sa.x, sa.y);
+	ctx.lineTo(sb.x, sb.y);
+	ctx.stroke();
+}
+
+function distanceToSegment(p: Point, a: Point, b: Point) {
+	const dx = b.x - a.x;
+	const dy = b.y - a.y;
+	const len2 = dx * dx + dy * dy || 1;
+	const k = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2));
+	return Math.hypot(p.x - (a.x + k * dx), p.y - (a.y + k * dy));
+}
+
+/** Size the canvas backing store for crisp lines on high-DPI screens. */
+export function prepareCanvas(canvas: HTMLCanvasElement, size: number): CanvasRenderingContext2D | null {
+	const ctx = canvas.getContext('2d');
+	if (!ctx) return null;
+	const dpr = window.devicePixelRatio || 1;
+	if (canvas.width !== Math.round(size * dpr)) canvas.width = canvas.height = Math.round(size * dpr);
+	ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+	return ctx;
+}

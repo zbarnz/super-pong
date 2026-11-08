@@ -1,0 +1,248 @@
+import { Room, type Client } from '@colyseus/core';
+import type { ArraySchema } from '@colyseus/schema';
+import {
+	createMatch,
+	encodeSide,
+	goalIndex,
+	knockOut,
+	livesLeft,
+	matchSnapshot,
+	setInput,
+	tick,
+	type LaneInput,
+	type MatchEvent,
+	type MatchState,
+	type SideKind
+} from '@superpong/engine';
+import { GameState, Player } from './GameState.ts';
+
+const MAX_PLAYERS = 12;
+const LIVES = 3;
+const TICK_RATE = 60;
+const PATCH_RATE = 30;
+/** Seconds before the first serve of a match. */
+const START_COUNTDOWN = 3;
+/** A dropped player's seat is held this long; a bot plays for them meanwhile. */
+const RECONNECT_SECONDS = 20;
+
+interface CreateOptions {
+	private?: boolean;
+}
+interface JoinOptions {
+	name?: string;
+}
+
+/** Events worth telling clients about right away (the rest show up in the state). */
+type BroadcastEvent = Extract<MatchEvent, { type: 'goal' | 'knockedOut' | 'matchOver' }>;
+
+const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; // no I/O, which look like 1/0
+
+function randomCode(length = 4): string {
+	let code = '';
+	for (let i = 0; i < length; i++) code += CODE_ALPHABET[Math.floor(Math.random() * CODE_ALPHABET.length)];
+	return code;
+}
+
+/**
+ * One lobby and the matches played in it. Players gather in the lobby, the host starts a match,
+ * and the engine runs it here; clients only send paddle input.
+ */
+export class ArenaRoom extends Room<{ state: GameState }> {
+	maxClients = MAX_PLAYERS;
+	state = new GameState();
+
+	private match?: MatchState;
+	private nextBot = 1;
+
+	async onCreate(options: CreateOptions = {}) {
+		// Short, human-friendly lobby code doubles as the room id, so joinById(code) works.
+		this.roomId = randomCode();
+		this.state.phase = 'lobby';
+		this.state.livesPerPlayer = LIVES;
+		this.state.maxPlayers = MAX_PLAYERS;
+		this.state.morphT = 1;
+		// Private lobbies are reachable only by code; public ones are used for quick match.
+		if (options.private) await this.setPrivate(true);
+
+		this.onMessage('input', (client, dir: unknown) => {
+			if (this.match && (dir === -1 || dir === 0 || dir === 1)) setInput(this.match, client.sessionId, dir as LaneInput);
+		});
+		this.onMessage('start', (client) => {
+			if (this.isHost(client) && this.state.phase !== 'playing') this.startMatch();
+		});
+		this.onMessage('addBot', (client) => {
+			if (this.isHost(client) && this.state.phase !== 'playing' && this.state.players.size < MAX_PLAYERS) this.addBot();
+		});
+		this.onMessage('removeBot', (client, id: unknown) => {
+			if (!this.isHost(client) || this.state.phase === 'playing' || typeof id !== 'string') return;
+			if (this.state.players.get(id)?.bot) this.state.players.delete(id);
+		});
+
+		this.setPatchRate(1000 / PATCH_RATE);
+		this.setSimulationInterval((ms) => this.update(ms / 1000), 1000 / TICK_RATE);
+	}
+
+	onJoin(client: Client, options: JoinOptions = {}) {
+		const player = this.newPlayer(options.name || `Player ${this.state.players.size + 1}`, false);
+		this.state.players.set(client.sessionId, player);
+		if (!this.state.host) this.state.host = client.sessionId;
+	}
+
+	onDrop(client: Client) {
+		const player = this.state.players.get(client.sessionId);
+		if (!player) return;
+		player.connected = false;
+		// A bot keeps their paddle moving while we wait for them.
+		const inMatch = this.match?.players.get(client.sessionId);
+		if (inMatch) inMatch.ai = true;
+		this.allowReconnection(client, RECONNECT_SECONDS).catch(() => this.removeHuman(client.sessionId));
+	}
+
+	onReconnect(client: Client) {
+		const player = this.state.players.get(client.sessionId);
+		if (!player) return;
+		player.connected = true;
+		const inMatch = this.match?.players.get(client.sessionId);
+		if (inMatch) {
+			inMatch.ai = false;
+			inMatch.input = 0;
+		}
+	}
+
+	onLeave(client: Client) {
+		this.removeHuman(client.sessionId);
+	}
+
+	// ─── Lobby ───────────────────────────────────────────────────────────────
+
+	private isHost(client: Client) {
+		return client.sessionId === this.state.host;
+	}
+
+	private newPlayer(name: string, bot: boolean) {
+		const used = new Set([...this.state.players.values()].map((p) => p.color));
+		let color = 0;
+		while (used.has(color)) color++;
+		const player = new Player();
+		player.name = name.trim().slice(0, 20);
+		player.color = color;
+		player.bot = bot;
+		player.connected = true;
+		player.inMatch = false;
+		player.lives = LIVES;
+		player.offset = 0;
+		player.lengthScale = 1;
+		player.depth = 0;
+		return player;
+	}
+
+	private addBot() {
+		const id = `bot-${this.nextBot++}`;
+		this.state.players.set(id, this.newPlayer(`Bot ${this.nextBot - 1}`, true));
+	}
+
+	/** A person left for good: out of the lobby, or knocked out of the running match. */
+	private removeHuman(id: string) {
+		const player = this.state.players.get(id);
+		if (!player) return;
+		if (this.match && this.state.phase === 'playing' && player.inMatch) {
+			// Keep their record until the match ends so their collapsing goal can still be drawn.
+			player.connected = false;
+			this.handleEvents(knockOut(this.match, id));
+		} else {
+			this.state.players.delete(id);
+		}
+		if (this.state.host === id) this.state.host = this.nextHost() ?? '';
+	}
+
+	private nextHost(): string | undefined {
+		for (const [id, p] of this.state.players) if (!p.bot && p.connected) return id;
+		return undefined;
+	}
+
+	// ─── Match ───────────────────────────────────────────────────────────────
+
+	private startMatch() {
+		// Drop anyone who left during the previous match.
+		for (const [id, p] of this.state.players) if (!p.connected && !p.bot) this.state.players.delete(id);
+		const ids = [...this.state.players.keys()];
+		if (ids.length < 2) return;
+
+		this.match = createMatch({
+			players: ids.map((id) => ({ id, ai: this.state.players.get(id)!.bot })),
+			seed: Math.floor(Math.random() * 2 ** 32),
+			config: { lives: LIVES, maxPlayers: MAX_PLAYERS }
+		});
+		this.match.serveIn = START_COUNTDOWN;
+		this.state.tuning = JSON.stringify(this.match.tuning);
+		this.state.winner = '';
+		this.state.phase = 'playing';
+		for (const p of this.state.players.values()) p.inMatch = true;
+		this.lock();
+		this.writeSnapshot();
+	}
+
+	private update(dt: number) {
+		if (!this.match || this.state.phase !== 'playing') return;
+		this.handleEvents(tick(this.match, dt));
+		this.writeSnapshot();
+	}
+
+	private handleEvents(events: MatchEvent[]) {
+		for (const e of events) {
+			if (e.type === 'goal' || e.type === 'knockedOut' || e.type === 'matchOver') {
+				this.broadcast('event', e satisfies BroadcastEvent);
+			}
+			if (e.type === 'matchOver') {
+				this.state.phase = 'finished';
+				this.state.winner = String(e.winner);
+				// New people can join for the rematch.
+				this.unlock();
+			}
+		}
+	}
+
+	/** Copy the match into the synced state. Only changed values go over the wire. */
+	private writeSnapshot() {
+		const match = this.match!;
+		const snap = matchSnapshot(match);
+		const s = this.state;
+		s.shapeOffset = snap.shape.offset;
+		syncArray(s.spans, snap.shape.spans);
+		syncArray(s.from, (snap.from as SideKind<string>[]).map(encodeSide));
+		syncArray(s.to, (snap.to as SideKind<string>[]).map(encodeSide));
+		s.morphT = snap.t;
+		s.ballX = match.ball.x;
+		s.ballY = match.ball.y;
+		s.ballLive = match.ballLive;
+		s.serveIn = match.ballLive ? 0 : Math.max(0, match.serveIn);
+		s.rallyTime = match.rallyTime;
+		for (const [key, scale] of match.cornerScale) if (s.cornerScale.get(key) !== scale) s.cornerScale.set(key, scale);
+
+		const sides = match.morph ? match.morph.change.to : match.arena.sides;
+		for (const [id, p] of s.players) {
+			const mp = match.players.get(id);
+			p.inMatch = goalIndex(sides, id) >= 0 || goalIndex(match.arena.sides, id) >= 0;
+			if (!mp) {
+				p.lives = 0; // knocked out
+				continue;
+			}
+			p.lives = Math.min(255, livesLeft(match, id));
+			p.offset = mp.paddle.offset;
+			p.lengthScale = mp.paddle.lengthScale;
+			p.depth = mp.paddle.depth;
+		}
+	}
+}
+
+/** Make a synced array equal `values`, touching only what changed. */
+function syncArray<T>(arr: ArraySchema<T>, values: T[]) {
+	if (arr.length !== values.length) {
+		arr.clear();
+		arr.push(...values);
+		return;
+	}
+	values.forEach((v, i) => {
+		if (arr.at(i) !== v) arr[i] = v;
+	});
+}

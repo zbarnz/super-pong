@@ -8,14 +8,14 @@ An npm workspace with three packages:
 | -------------- | --------------------------------------------------------------------------------------------------- |
 | `engine/`      | `@superpong/engine`: arena geometry, shape changes and physics. Pure TypeScript, no DOM, with tests |
 | `frontend/`    | SvelteKit app: UI, canvas rendering, the test arena, and REST routes (`/api/users`) on Postgres     |
-| `game-server/` | [Colyseus](https://colyseus.io) server: owns the game state and runs the physics                    |
+| `game-server/` | [Colyseus](https://colyseus.io) server: lobbies, and runs matches with the engine                  |
 
 The arena is an N-sided shape, one goal per player, with round bumpers between neighbouring goals. With two
 players left it becomes a classic pong court. Try it at `/arena` (you're P1, move with ↑/↓).
 
-The game server runs the simulation at 60 Hz and sends state to clients 30 times a second. Clients only send
-inputs (`up` / `down` / `stop`). They smooth the ball and the opponent's paddle between updates, and move
-their own paddle immediately so it feels responsive.
+The game server runs the engine at 60 Hz and sends a compact snapshot of the arena 30 times a second. Clients
+only send paddle input. They smooth everything between snapshots, and move their own paddle immediately so it
+feels responsive. Every player has 3 lives; run out and your goal collapses. The last player standing wins.
 
 ## Running locally
 
@@ -29,8 +29,8 @@ npm test        # engine tests (geometry, shape changes, simulated matches)
 npm run check   # type-check all three packages
 ```
 
-Open two browser tabs and click **Find Game** in both. Or click **Create Lobby** in one tab and enter the code
-in the other.
+Click **Create Lobby**, then **+ Add bot** a few times and **Start match** to play alone. To play with others,
+share the lobby code (or have everyone click **Find Game**); the host starts the match once 2+ players are in.
 
 The game works without the database. Only saving users needs Postgres.
 
@@ -38,7 +38,7 @@ The game works without the database. Only saving users needs Postgres.
 
 - `frontend`: `PUBLIC_GAME_SERVER_URL` (default `ws://<current host>:2567`), `DATABASE_URL`
   (default `postgres://admin:password@localhost:5435/superpong`)
-- `game-server`: `PORT` (default `2567`). Its rectangle-only physics in `game-server/src/constants.ts` is being replaced
-  by the engine.
+- `game-server`: `PORT` (default `2567`). Lives, max players and the start countdown are at the top of
+  `game-server/src/rooms/ArenaRoom.ts`.
 - Arena gameplay tuning (ball speed and size, paddle and bumper sizes, AI speed) is `DEFAULT_TUNING` in
   `engine/src/tuning.ts`. Each match carries its own copy, so powerups and game modes can change it per match.

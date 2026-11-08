@@ -47,6 +47,11 @@ export interface MatchConfig {
 	morphDuration: number;
 	minPlayers: number;
 	maxPlayers: number;
+	/**
+	 * Goals a player can let in before they're knocked out. Undefined = unlimited (no one is ever
+	 * knocked out by goals; the test arena plays this way).
+	 */
+	lives?: number;
 }
 
 export const DEFAULT_MATCH_CONFIG: Readonly<MatchConfig> = Object.freeze({
@@ -101,6 +106,10 @@ export interface MatchState {
 	lastTouch?: PlayerId;
 	/** Seeded random state (see rng.ts). */
 	rng: number;
+	/** Players to knock out once the current shape change finishes. */
+	pendingOut: PlayerId[];
+	/** Set when the match is over; nothing moves after that. */
+	winner?: PlayerId;
 }
 
 export type MatchEvent =
@@ -111,7 +120,9 @@ export type MatchEvent =
 	| { type: 'obstacleHit'; id: string }
 	| { type: 'goal'; against: PlayerId; lastTouch?: PlayerId }
 	| { type: 'morphStart'; kind: 'add' | 'remove'; player: PlayerId }
-	| { type: 'morphEnd'; kind: 'add' | 'remove'; player: PlayerId };
+	| { type: 'morphEnd'; kind: 'add' | 'remove'; player: PlayerId }
+	| { type: 'knockedOut'; player: PlayerId }
+	| { type: 'matchOver'; winner: PlayerId };
 
 export interface CreateMatchOptions {
 	players: { id: PlayerId; ai?: boolean }[];
@@ -134,7 +145,8 @@ export function createMatch({ players, seed = 1, config, tuning }: CreateMatchOp
 		ballLive: false,
 		serveIn: 0,
 		rallyTime: 0,
-		rng: seed >>> 0
+		rng: seed >>> 0,
+		pendingOut: []
 	};
 	state.serveIn = state.config.serveDelay;
 	for (const p of players) state.players.set(p.id, newPlayer(state, p.id, p.ai ?? false));
@@ -161,10 +173,43 @@ export function addPlayer(state: MatchState, id: PlayerId, opts: { ai?: boolean 
 
 /** Eliminate a player; their goal collapses. Returns the events, or none if it isn't allowed right now. */
 export function eliminate(state: MatchState, id: PlayerId): MatchEvent[] {
-	if (state.morph || goalCount(state.arena) <= state.config.minPlayers) return [];
+	if (state.morph || state.winner !== undefined || goalCount(state.arena) <= state.config.minPlayers) return [];
 	const index = goalIndex(state.arena.sides, id);
 	const change = index >= 0 ? planRemove(state.arena, index) : undefined;
 	return change ? startMorph(state, change, 'remove', id) : [];
+}
+
+/**
+ * Knock a player out of the game: they ran out of lives, or left. Their goal collapses; if that
+ * leaves only one player, the match is over and they win. If the arena is mid-change, the
+ * knockout waits until it settles.
+ */
+export function knockOut(state: MatchState, id: PlayerId): MatchEvent[] {
+	if (state.winner !== undefined || goalIndex(state.arena.sides, id) < 0) return [];
+	if (state.morph) {
+		if (!state.pendingOut.includes(id)) state.pendingOut.push(id);
+		return [];
+	}
+	if (goalCount(state.arena) > state.config.minPlayers) {
+		return [{ type: 'knockedOut', player: id }, ...eliminate(state, id)];
+	}
+	// Last two: the other one wins.
+	const winner = state.arena.sides.find((k) => k.type === 'goal' && k.player !== id);
+	if (!winner || winner.type !== 'goal') return [];
+	state.winner = winner.player;
+	endRally(state);
+	return [
+		{ type: 'knockedOut', player: id },
+		{ type: 'matchOver', winner: winner.player }
+	];
+}
+
+/** Goals `id` can still let in before being knocked out (Infinity without a lives limit). */
+export function livesLeft(state: MatchState, id: PlayerId): number {
+	const lives = state.config.lives;
+	const player = state.players.get(id);
+	if (lives === undefined || !player) return Infinity;
+	return Math.max(0, lives - player.conceded);
 }
 
 function startMorph(state: MatchState, change: ArenaChange<PlayerId>, kind: Morph['kind'], player: PlayerId): MatchEvent[] {
@@ -187,6 +232,7 @@ function endRally(state: MatchState) {
 
 /** Advance the match by `dt` seconds. */
 export function tick(state: MatchState, dt: number): MatchEvent[] {
+	if (state.winner !== undefined) return [];
 	if (state.morph) return stepMorph(state, dt);
 
 	const events: MatchEvent[] = [];
@@ -234,6 +280,7 @@ export function tick(state: MatchState, dt: number): MatchEvent[] {
 		if (player) player.conceded++;
 		events.push({ type: 'goal', against, lastTouch: state.lastTouch });
 		endRally(state);
+		if (livesLeft(state, against) <= 0) events.push(...knockOut(state, against));
 	}
 	return events;
 }
@@ -250,7 +297,10 @@ function stepMorph(state: MatchState, dt: number): MatchEvent[] {
 	state.morph = undefined;
 	if (morph.kind === 'remove') state.players.delete(morph.player);
 	endRally(state);
-	return [{ type: 'morphEnd', kind: morph.kind, player: morph.player }];
+	const events: MatchEvent[] = [{ type: 'morphEnd', kind: morph.kind, player: morph.player }];
+	const next = state.pendingOut.shift();
+	if (next !== undefined) events.push(...knockOut(state, next));
+	return events;
 }
 
 function movePaddles(state: MatchState, sides: Side[], dt: number) {
@@ -331,9 +381,14 @@ export function sideLooks(state: MatchState): { from: SideKind<PlayerId>[]; to: 
 
 /** Bumper radius at vertex `v` of `kinds` (0 if there's no bumper there, or a powerup removed it). */
 export function bumperRadius(state: MatchState, kinds: SideKind<PlayerId>[], v: number): number {
+	return bumperRadiusAt(kinds, v, state.tuning, (key) => state.cornerScale.get(key) ?? 1);
+}
+
+/** Same as `bumperRadius`, for callers without a full match (e.g. a client drawing a network snapshot). */
+export function bumperRadiusAt<P>(kinds: SideKind<P>[], v: number, tuning: Tuning, scale: (key: string) => number): number {
 	if (!hasBumper(kinds, v)) return 0;
 	const key = cornerKey(kinds, v);
-	return state.tuning.bumperRadius * (key === undefined ? 1 : (state.cornerScale.get(key) ?? 1));
+	return tuning.bumperRadius * (key === undefined ? 1 : scale(key));
 }
 
 /** What's at each end of goal `i` of `kinds`. */

@@ -1,225 +1,293 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
 	import { goto } from '$app/navigation';
-	import { connect, forget, type PongRoom, type PongState, type PlayerState } from '$lib/game/client';
+	import {
+		arenaView,
+		bumperRadiusAt,
+		decodeSide,
+		DEFAULT_TUNING,
+		goalEnds,
+		goalIndex,
+		paddleTravel,
+		type ArenaView,
+		type LaneInput,
+		type PaddlePose,
+		type Point,
+		type Tuning
+	} from '@superpong/engine';
+	import { connect, forget, type ArenaRoom, type ArenaRoomState, type RoomEvent } from '$lib/game/client';
+	import { Camera, drawArena, playerColor, prepareCanvas } from '$lib/arena/renderer';
 
 	export let data: { code: string };
 
-	/** Render this far behind the newest server snapshot so there are always two to interpolate between. */
+	/** Render this far behind the newest snapshot so there are always two to interpolate between. */
 	const INTERP_DELAY_MS = 70;
-	/** A jump this large between snapshots is a reset (goal / serve), not motion — snap instead of sliding. */
-	const TELEPORT_DISTANCE = 150;
+	/** A ball jump this large between snapshots is a serve or reset, not motion: snap instead of sliding. */
+	const TELEPORT_DISTANCE = 0.3;
+	const GOAL_FLASH_MS = 500;
+	const TOAST_MS = 2500;
 
+	/** One server update, copied out of the live (mutable) room state. */
 	interface Snapshot {
-		t: number;
-		ballX: number;
-		ballY: number;
-		left: number;
-		right: number;
+		at: number;
+		offset: number;
+		spans: number[];
+		from: string[];
+		to: string[];
+		morphT: number;
+		ball: Point;
+		poses: Map<string, PaddlePose>;
 	}
 
-	let canvas: HTMLCanvasElement;
-	let room: PongRoom | undefined;
+	interface LobbyPlayer {
+		id: string;
+		name: string;
+		color: string;
+		bot: boolean;
+		connected: boolean;
+		inMatch: boolean;
+		lives: number;
+		isHost: boolean;
+		isMe: boolean;
+	}
+
+	let room: ArenaRoom | undefined;
 	let status = 'Connecting…';
 	let error = '';
 
-	// Reactive copies of the bits of state the HTML overlay shows.
-	let phase: PongState['phase'] = 'waiting';
+	// Reactive copies for the HTML (updated only when something visible changes).
+	let phase: ArenaRoomState['phase'] = 'lobby';
+	let lobby: LobbyPlayer[] = [];
+	let amHost = false;
+	let maxPlayers = 12;
 	let countdown = 0;
-	let winner = '';
-	let me: PlayerState | undefined;
-	let left: PlayerState | undefined;
-	let right: PlayerState | undefined;
+	let winnerName = '';
+	let toast = '';
+	let toastTimer: ReturnType<typeof setTimeout> | undefined;
+	let lobbySignature = '';
 
 	let snapshots: Snapshot[] = [];
-	let dir: -1 | 0 | 1 = 0;
-	let predictedY: number | undefined;
-	let lastFrame = 0;
-	let rafId = 0;
+	let tuning: Tuning = DEFAULT_TUNING;
+	let tuningJson = '';
+	let flash: { id: string; until: number } | undefined;
+
+	// Your own paddle is predicted locally so it responds instantly.
+	let predicted: number | undefined;
+	let sentInput: LaneInput = 0;
 	const keys = new Set<string>();
 
-	function readPlayers(state: PongState) {
-		left = right = undefined;
-		for (const p of state.players.values()) {
-			if (p.side === 'left') left = p;
-			else right = p;
+	let container: HTMLDivElement;
+	let canvas: HTMLCanvasElement;
+	let size = 600;
+	const camera = new Camera(size);
+	let rafId = 0;
+	let lastFrame = 0;
+	let resizeObserver: ResizeObserver | undefined;
+
+	/** Your session id; set as soon as you've joined, before the first state arrives. */
+	let me = '';
+
+	// ─── State from the server ────────────────────────────────────────────────
+
+	function onState(s: ArenaRoomState) {
+		if (s.tuning && s.tuning !== tuningJson) {
+			tuningJson = s.tuning;
+			tuning = { ...DEFAULT_TUNING, ...JSON.parse(s.tuning) };
 		}
-		me = room ? state.players.get(room.sessionId) : undefined;
+		if (s.phase === 'playing' || s.phase === 'finished') {
+			const poses = new Map<string, PaddlePose>();
+			for (const [id, p] of s.players) poses.set(id, { offset: p.offset, lengthScale: p.lengthScale, depth: p.depth });
+			snapshots.push({
+				at: performance.now(),
+				offset: s.shapeOffset,
+				spans: Array.from(s.spans),
+				from: Array.from(s.from),
+				to: Array.from(s.to),
+				morphT: s.morphT,
+				ball: { x: s.ballX, y: s.ballY },
+				poses
+			});
+			if (snapshots.length > 30) snapshots = snapshots.slice(-30);
+		}
+		syncHud(s);
 	}
 
-	function onState(state: PongState) {
-		phase = state.phase;
-		countdown = state.countdown;
-		winner = state.winner;
-		readPlayers(state);
-		snapshots.push({
-			t: performance.now(),
-			ballX: state.ball.x,
-			ballY: state.ball.y,
-			left: left?.y ?? state.height / 2,
-			right: right?.y ?? state.height / 2
-		});
-		if (snapshots.length > 30) snapshots = snapshots.slice(-30);
+	/** Copy what the HTML shows into Svelte variables, only when it changes. */
+	function syncHud(s: ArenaRoomState) {
+		if (phase !== s.phase) {
+			if (s.phase === 'playing') {
+				snapshots = [];
+				predicted = undefined;
+			}
+			phase = s.phase;
+		}
+		maxPlayers = s.maxPlayers || 12;
+		const next = !s.ballLive && s.serveIn > 0.9 && s.phase === 'playing' ? Math.ceil(s.serveIn) : 0;
+		if (next !== countdown) countdown = next;
+		const winner = s.winner ? (s.players.get(s.winner)?.name ?? 'Someone') : '';
+		if (winner !== winnerName) winnerName = winner;
+
+		const players: LobbyPlayer[] = [...s.players.entries()].map(([id, p]) => ({
+			id,
+			name: p.name,
+			color: playerColor(p.color),
+			bot: p.bot,
+			connected: p.connected,
+			inMatch: p.inMatch,
+			lives: p.lives,
+			isHost: id === s.host,
+			isMe: id === me
+		}));
+		const signature = JSON.stringify(players);
+		if (signature !== lobbySignature) {
+			lobbySignature = signature;
+			lobby = players;
+		}
+		if (amHost !== (s.host === me)) amHost = s.host === me;
 	}
+
+	function onEvent(e: RoomEvent) {
+		const name = (id?: string) => (id && room?.state.players.get(id)?.name) || 'Someone';
+		if (e.type === 'goal') flash = { id: e.against, until: performance.now() + GOAL_FLASH_MS };
+		if (e.type === 'knockedOut') showToast(e.player === me ? 'You were knocked out' : `${name(e.player)} was knocked out`);
+	}
+
+	function showToast(text: string) {
+		toast = text;
+		clearTimeout(toastTimer);
+		toastTimer = setTimeout(() => (toast = ''), TOAST_MS);
+	}
+
+	// ─── Interpolation ────────────────────────────────────────────────────────
 
 	const lerp = (a: number, b: number, k: number) => a + (b - a) * k;
 
+	/** The arena as of `INTERP_DELAY_MS` ago, blended between the two snapshots around that time. */
 	function interpolated(now: number): Snapshot | undefined {
 		const renderAt = now - INTERP_DELAY_MS;
 		for (let i = snapshots.length - 1; i > 0; i--) {
 			const a = snapshots[i - 1];
 			const b = snapshots[i];
-			if (a.t <= renderAt && renderAt <= b.t) {
-				const k = (renderAt - a.t) / (b.t - a.t || 1);
-				const jumped = Math.hypot(b.ballX - a.ballX, b.ballY - a.ballY) > TELEPORT_DISTANCE;
-				return {
-					t: renderAt,
-					ballX: jumped ? b.ballX : lerp(a.ballX, b.ballX, k),
-					ballY: jumped ? b.ballY : lerp(a.ballY, b.ballY, k),
-					left: lerp(a.left, b.left, k),
-					right: lerp(a.right, b.right, k)
-				};
+			if (a.at > renderAt || renderAt > b.at) continue;
+			// Different side lists (a shape change just started or ended): nothing sensible to blend.
+			const sameSides =
+				a.spans.length === b.spans.length && a.from.join() === b.from.join() && a.to.join() === b.to.join();
+			if (!sameSides) return b;
+			const k = (renderAt - a.at) / (b.at - a.at || 1);
+			const jumped = Math.hypot(b.ball.x - a.ball.x, b.ball.y - a.ball.y) > TELEPORT_DISTANCE;
+			const poses = new Map<string, PaddlePose>();
+			for (const [id, pb] of b.poses) {
+				const pa = a.poses.get(id);
+				poses.set(id, pa ? { ...pb, offset: lerp(pa.offset, pb.offset, k), depth: lerp(pa.depth, pb.depth, k) } : pb);
 			}
+			return {
+				at: renderAt,
+				offset: lerp(a.offset, b.offset, k),
+				spans: a.spans.map((s, j) => lerp(s, b.spans[j], k)),
+				from: b.from,
+				to: b.to,
+				morphT: lerp(a.morphT, b.morphT, k),
+				ball: jumped ? b.ball : { x: lerp(a.ball.x, b.ball.x, k), y: lerp(a.ball.y, b.ball.y, k) },
+				poses
+			};
 		}
 		return snapshots[snapshots.length - 1];
 	}
 
-	/**
-	 * Client-side prediction for our own paddle: move it immediately on input using the same
-	 * speed/clamp as the server, and drift back to the server's value whenever we're idle.
-	 */
-	function predictOwnPaddle(state: PongState, dt: number) {
-		if (!me) return;
-		if (predictedY === undefined) predictedY = me.y;
-		const canMove = state.phase === 'playing' || state.phase === 'countdown';
-		const half = state.paddleHeight / 2;
-		if (canMove && dir !== 0) {
-			predictedY = Math.max(half, Math.min(state.height - half, predictedY + dir * state.paddleSpeed * dt));
-		} else {
-			predictedY = lerp(predictedY, me.y, Math.min(1, dt * 12));
-		}
+	function viewOf(snap: Snapshot, myOffset?: number): ArenaView<string> {
+		return arenaView<string>({
+			shape: { offset: snap.offset, spans: snap.spans },
+			from: snap.from.map(decodeSide),
+			to: snap.to.map(decodeSide),
+			t: snap.morphT,
+			tuning,
+			pose: (id) => {
+				const pose = snap.poses.get(id);
+				return pose && id === me && myOffset !== undefined ? { ...pose, offset: myOffset } : pose;
+			},
+			cornerScale: (key) => room?.state.cornerScale.get(key) ?? 1
+		});
 	}
 
-	function draw(now: number) {
-		rafId = requestAnimationFrame(draw);
-		const dt = lastFrame ? (now - lastFrame) / 1000 : 0;
+	// ─── Frame loop ───────────────────────────────────────────────────────────
+
+	function frame(now: number) {
+		rafId = requestAnimationFrame(frame);
+		const dt = lastFrame ? Math.min(now - lastFrame, 50) / 1000 : 0;
 		lastFrame = now;
+		camera.size = size;
+		if (!room || phase === 'lobby' || !canvas) return;
 
-		const state = room?.state;
-		const ctx = canvas?.getContext('2d');
-		if (!state || !ctx || !state.width) return;
-
-		if (canvas.width !== state.width) canvas.width = state.width;
-		if (canvas.height !== state.height) canvas.height = state.height;
-
-		predictOwnPaddle(state, dt);
 		const snap = interpolated(now);
 		if (!snap) return;
+		let view = viewOf(snap);
 
-		const css = getComputedStyle(canvas);
-		const leftColor = css.getPropertyValue('--primary-color') || '#4caf50';
-		const rightColor = css.getPropertyValue('--secondary-color') || '#f44336';
-		const ballColor = css.getPropertyValue('--tertiary-color') || '#c349fc';
+		// Keep your goal on the left. Once you're out, the camera stays where it was.
+		let mine = goalIndex(view.to, me);
+		if (mine < 0) mine = goalIndex(view.from, me);
+		if (mine >= 0) camera.faceLeft(view.sides[mine]);
 
-		ctx.fillStyle = '#1b1e24';
-		ctx.fillRect(0, 0, state.width, state.height);
-
-		// Center line
-		ctx.strokeStyle = '#3a3f4b';
-		ctx.lineWidth = 4;
-		ctx.setLineDash([12, 14]);
-		ctx.beginPath();
-		ctx.moveTo(state.width / 2, 0);
-		ctx.lineTo(state.width / 2, state.height);
-		ctx.stroke();
-		ctx.setLineDash([]);
-
-		const { paddleWidth: pw, paddleHeight: ph, paddleMargin: pm } = state;
-		const leftY = me?.side === 'left' && predictedY !== undefined ? predictedY : snap.left;
-		const rightY = me?.side === 'right' && predictedY !== undefined ? predictedY : snap.right;
-
-		if (left) {
-			ctx.fillStyle = leftColor;
-			ctx.fillRect(pm, leftY - ph / 2, pw, ph);
-		}
-		if (right) {
-			ctx.fillStyle = rightColor;
-			ctx.fillRect(state.width - pm - pw, rightY - ph / 2, pw, ph);
+		const up = keys.has('arrowup') || keys.has('w');
+		const down = keys.has('arrowdown') || keys.has('s');
+		const input = mine >= 0 && phase === 'playing' ? camera.laneInput(view.sides[mine], up === down ? 0 : up ? -1 : 1) : 0;
+		if (input !== sentInput) {
+			sentInput = input;
+			room.send('input', input);
 		}
 
-		ctx.fillStyle = ballColor;
-		ctx.beginPath();
-		ctx.arc(snap.ballX, snap.ballY, state.ballRadius, 0, Math.PI * 2);
-		ctx.fill();
+		// Predict your own paddle: move it now with the same speed and limits the server uses,
+		// and ease back to the server's position whenever you're not pressing anything.
+		const serverMine = snapshots[snapshots.length - 1]?.poses.get(me);
+		if (mine >= 0 && serverMine) {
+			predicted ??= serverMine.offset;
+			if (input !== 0) {
+				const kinds = view.to;
+				const scale = (key: string) => room?.state.cornerScale.get(key) ?? 1;
+				const ends = goalEnds(kinds, mine, (v) => bumperRadiusAt(kinds, v, tuning, scale));
+				const travel = paddleTravel(view.sides[mine], ends, serverMine, tuning);
+				if (travel > 0) predicted = Math.max(-1, Math.min(1, predicted + (input * tuning.paddleSpeed * dt) / travel));
+			} else {
+				predicted = lerp(predicted, serverMine.offset, Math.min(1, dt * 12));
+			}
+			view = viewOf(snap, predicted);
+		}
+
+		const ctx = prepareCanvas(canvas, size);
+		if (!ctx) return;
+		const state = room.state;
+		drawArena({
+			ctx,
+			camera,
+			view,
+			ball: snap.ball,
+			ballLive: state.ballLive,
+			color: (id) => playerColor(state.players.get(id)?.color ?? 0),
+			label: (id) => {
+				const p = state.players.get(id);
+				if (!p) return '';
+				return `${p.name}${id === me ? ' (you)' : ''} ${'♥'.repeat(Math.min(p.lives, 9))}`;
+			},
+			flashing: (id) => !!flash && flash.id === id && now < flash.until
+		});
 	}
 
-	// ─── Input ────────────────────────────────────────────────────────────────
-
-	function setDir(next: -1 | 0 | 1) {
-		if (next === dir) return;
-		dir = next;
-		room?.send('input', dir);
-	}
-
-	function updateDirFromKeys() {
-		const up = keys.has('w') || keys.has('arrowup');
-		const down = keys.has('s') || keys.has('arrowdown');
-		setDir(up === down ? 0 : up ? -1 : 1);
-	}
+	// ─── Input & lobby actions ────────────────────────────────────────────────
 
 	function onKeyDown(e: KeyboardEvent) {
 		const k = e.key.toLowerCase();
 		if (['w', 's', 'arrowup', 'arrowdown'].includes(k)) {
 			e.preventDefault();
 			keys.add(k);
-			updateDirFromKeys();
 		}
 	}
 
 	function onKeyUp(e: KeyboardEvent) {
 		keys.delete(e.key.toLowerCase());
-		updateDirFromKeys();
 	}
 
-	function onBlur() {
-		keys.clear();
-		setDir(0);
-	}
-
-	/** Touch / mouse: hold on the top or bottom half of the court. */
-	function onPointer(e: PointerEvent) {
-		if (e.type === 'pointerup' || e.type === 'pointercancel' || e.type === 'pointerleave' || !e.buttons) {
-			setDir(0);
-			return;
-		}
-		const rect = canvas.getBoundingClientRect();
-		setDir(e.clientY - rect.top < rect.height / 2 ? -1 : 1);
-	}
-
-	// ─── Lifecycle ────────────────────────────────────────────────────────────
-
-	onMount(async () => {
-		try {
-			room = await connect(data.code);
-		} catch (err) {
-			error = `Couldn't join lobby ${data.code}: ${(err as Error).message}`;
-			return;
-		}
-		status = '';
-		room.onStateChange(onState);
-		if (room.state?.players) onState(room.state);
-		room.onDrop(() => (status = 'Connection lost — reconnecting…'));
-		room.onReconnect(() => (status = ''));
-		room.onLeave((code) => {
-			if (code > 1000) error = 'Disconnected from the game server.';
-		});
-		rafId = requestAnimationFrame(draw);
-	});
-
-	onDestroy(() => {
-		cancelAnimationFrame(rafId);
-		room?.leave();
-	});
+	const start = () => room?.send('start');
+	const addBot = () => room?.send('addBot');
+	const removeBot = (id: string) => room?.send('removeBot', id);
 
 	async function leave() {
 		forget(data.code);
@@ -230,24 +298,49 @@
 
 	function copyCode() {
 		navigator.clipboard?.writeText(data.code);
+		showToast('Lobby code copied');
 	}
 
-	$: opponent = me ? (me.side === 'left' ? right : left) : undefined;
-	$: banner =
-		phase === 'waiting'
-			? 'Waiting for an opponent…'
-			: phase === 'countdown'
-				? String(countdown)
-				: phase === 'paused'
-					? 'Opponent disconnected — waiting for them to come back…'
-					: phase === 'finished'
-						? winner === me?.side
-							? 'You win!'
-							: `${(winner === 'left' ? left : right)?.name ?? 'Opponent'} wins`
-						: '';
+	function fitCanvas(width = container?.clientWidth ?? 600) {
+		const top = container?.getBoundingClientRect().top ?? 160;
+		size = Math.max(240, Math.floor(Math.min(width, window.innerHeight - top - 16)));
+	}
+
+	onMount(async () => {
+		try {
+			room = await connect(data.code);
+		} catch (err) {
+			error = `Couldn't join lobby ${data.code}: ${(err as Error).message}`;
+			return;
+		}
+		me = room.sessionId;
+		status = '';
+		room.onStateChange(onState);
+		if (room.state?.players) onState(room.state);
+		room.onMessage('event', onEvent);
+		room.onDrop(() => (status = 'Connection lost. Reconnecting…'));
+		room.onReconnect(() => (status = ''));
+		room.onLeave((code) => {
+			if (code > 1000) error = 'Disconnected from the game server.';
+		});
+		rafId = requestAnimationFrame(frame);
+	});
+
+	$: if (container) {
+		resizeObserver?.disconnect();
+		resizeObserver = new ResizeObserver(([entry]) => fitCanvas(entry.contentRect.width));
+		resizeObserver.observe(container);
+	}
+
+	onDestroy(() => {
+		if (typeof cancelAnimationFrame !== 'undefined') cancelAnimationFrame(rafId);
+		resizeObserver?.disconnect();
+		clearTimeout(toastTimer);
+		room?.leave();
+	});
 </script>
 
-<svelte:window on:keydown={onKeyDown} on:keyup={onKeyUp} on:blur={onBlur} />
+<svelte:window on:keydown={onKeyDown} on:keyup={onKeyUp} on:blur={() => keys.clear()} on:resize={() => fitCanvas()} />
 
 <main>
 	<div class="topbar">
@@ -257,42 +350,55 @@
 
 	{#if error}
 		<p class="error">{error}</p>
-		<button class="leave" on:click={leave}>Back to home</button>
+		<button on:click={leave}>Back to home</button>
+	{:else if status}
+		<p class="status">{status}</p>
+	{:else if phase === 'lobby'}
+		<section class="lobby">
+			<h2>Lobby</h2>
+			<p class="hint">Share code <strong>{data.code}</strong>. {lobby.length}/{maxPlayers} players.</p>
+			<ul>
+				{#each lobby as p (p.id)}
+					<li>
+						<span class="dot" style="background: {p.color}" />
+						<span class="name">{p.name}</span>
+						{#if p.isMe}<span class="tag">you</span>{/if}
+						{#if p.isHost}<span class="tag">host</span>{/if}
+						{#if p.bot}<span class="tag">bot</span>{/if}
+						{#if p.bot && amHost}<button class="small" on:click={() => removeBot(p.id)}>Remove</button>{/if}
+					</li>
+				{/each}
+			</ul>
+			{#if amHost}
+				<div class="actions">
+					<button on:click={addBot} disabled={lobby.length >= maxPlayers}>+ Add bot</button>
+					<button class="primary" on:click={start} disabled={lobby.length < 2}>Start match</button>
+				</div>
+				{#if lobby.length < 2}<p class="hint">You need at least 2 players. Add a bot to practice.</p>{/if}
+			{:else}
+				<p class="hint">Waiting for the host to start…</p>
+			{/if}
+		</section>
 	{:else}
-		<div class="scoreboard">
-			<span class="name left">{left?.name ?? '—'}{left && !left.connected ? ' (away)' : ''}</span>
-			<span class="score">{left?.score ?? 0} : {right?.score ?? 0}</span>
-			<span class="name right">{right?.name ?? '—'}{right && !right.connected ? ' (away)' : ''}</span>
-		</div>
-
-		<div class="court">
-			<canvas
-				bind:this={canvas}
-				on:pointerdown={onPointer}
-				on:pointermove={onPointer}
-				on:pointerup={onPointer}
-				on:pointercancel={onPointer}
-				on:pointerleave={onPointer}
-			/>
-			{#if status || banner}
+		<div class="arena" bind:this={container}>
+			<canvas bind:this={canvas} style="width: {size}px; height: {size}px" />
+			{#if countdown || phase === 'finished' || toast}
 				<div class="overlay">
-					<p class:big={phase === 'countdown'}>{status || banner}</p>
-					{#if phase === 'waiting' && !status}
-						<p class="hint">Share code <strong>{data.code}</strong> with a friend</p>
-					{/if}
 					{#if phase === 'finished'}
-						<button class="rematch" disabled={me?.wantsRematch} on:click={() => room?.send('rematch')}>
-							{me?.wantsRematch ? (opponent?.wantsRematch ? 'Starting…' : 'Waiting for opponent…') : 'Rematch'}
-						</button>
+						<p class="big">{winnerName} wins!</p>
+						{#if amHost}
+							<button class="primary" on:click={start}>Play again</button>
+						{:else}
+							<p>Waiting for the host to start a rematch…</p>
+						{/if}
+					{:else if countdown}
+						<p class="big">{countdown}</p>
 					{/if}
+					{#if toast}<p class="toast">{toast}</p>{/if}
 				</div>
 			{/if}
 		</div>
-
-		<p class="controls">
-			{#if me}You are <strong class={me.side}>{me.side}</strong> · {/if}Move with <kbd>W</kbd>/<kbd>S</kbd> or
-			<kbd>↑</kbd>/<kbd>↓</kbd> · first to {room?.state?.winningScore ?? 7}
-		</p>
+		<p class="hint">Your goal is on the left. Move with <kbd>↑</kbd>/<kbd>↓</kbd> or <kbd>W</kbd>/<kbd>S</kbd>.</p>
 	{/if}
 </main>
 
@@ -301,7 +407,7 @@
 		font-family: 'Arial', sans-serif;
 		color: var(--text-color);
 		padding: 16px;
-		max-width: 900px;
+		max-width: 1100px;
 		margin: 0 auto;
 	}
 
@@ -318,10 +424,26 @@
 		cursor: pointer;
 		color: var(--text-color);
 		background: #3a3f4b;
+		font-size: 1rem;
 	}
 
 	button:hover:enabled {
 		background: var(--button-hover-color);
+	}
+
+	button:disabled {
+		opacity: 0.4;
+		cursor: not-allowed;
+	}
+
+	button.primary {
+		background: var(--primary-color);
+	}
+
+	button.small {
+		padding: 2px 8px;
+		font-size: 0.8rem;
+		margin-left: auto;
 	}
 
 	.code strong {
@@ -329,18 +451,34 @@
 		color: var(--tertiary-color);
 	}
 
-	.scoreboard {
-		display: grid;
-		grid-template-columns: 1fr auto 1fr;
-		align-items: center;
-		gap: 12px;
-		margin-bottom: 8px;
+	.lobby {
+		max-width: 420px;
+		margin: 24px auto;
+		text-align: center;
 	}
 
-	.score {
-		font-size: 2rem;
-		font-weight: bold;
-		font-variant-numeric: tabular-nums;
+	.lobby ul {
+		list-style: none;
+		padding: 0;
+		margin: 16px 0;
+		text-align: left;
+	}
+
+	.lobby li {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		padding: 8px 10px;
+		border-radius: 4px;
+		background: #1b1e24;
+		margin-bottom: 6px;
+	}
+
+	.dot {
+		width: 12px;
+		height: 12px;
+		border-radius: 50%;
+		flex: none;
 	}
 
 	.name {
@@ -349,28 +487,28 @@
 		white-space: nowrap;
 	}
 
-	.name.left,
-	strong.left {
-		color: var(--primary-color);
-		text-align: left;
+	.tag {
+		font-size: 0.75rem;
+		opacity: 0.7;
+		border: 1px solid #555;
+		border-radius: 3px;
+		padding: 0 4px;
 	}
 
-	.name.right,
-	strong.right {
-		color: var(--secondary-color);
-		text-align: right;
+	.actions {
+		display: flex;
+		justify-content: center;
+		gap: 10px;
 	}
 
-	.court {
+	.arena {
 		position: relative;
+		display: flex;
+		justify-content: center;
 	}
 
 	canvas {
 		display: block;
-		width: 100%;
-		aspect-ratio: 8 / 5;
-		border-radius: 6px;
-		touch-action: none;
 	}
 
 	.overlay {
@@ -380,36 +518,35 @@
 		flex-direction: column;
 		align-items: center;
 		justify-content: center;
-		background: rgba(0, 0, 0, 0.35);
-		border-radius: 6px;
-		text-align: center;
 		pointer-events: none;
+		text-align: center;
 	}
 
 	.overlay button {
 		pointer-events: auto;
-		background: var(--tertiary-color);
-		font-size: 1rem;
 	}
 
 	.overlay p {
-		font-size: 1.4rem;
 		margin: 8px;
+		font-size: 1.2rem;
+		text-shadow: 0 2px 6px #000;
 	}
 
-	.overlay p.big {
-		font-size: 5rem;
+	.overlay .big {
+		font-size: 3.5rem;
 		font-weight: bold;
 	}
 
-	.overlay .hint {
-		font-size: 1rem;
-		opacity: 0.8;
+	.toast {
+		background: rgba(0, 0, 0, 0.6);
+		padding: 6px 12px;
+		border-radius: 4px;
 	}
 
-	.controls {
-		opacity: 0.7;
+	.hint,
+	.status {
 		text-align: center;
+		opacity: 0.7;
 	}
 
 	kbd {

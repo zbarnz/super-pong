@@ -1,33 +1,50 @@
 import { Client, type Room } from '@colyseus/sdk';
 import { env } from '$env/dynamic/public';
 
-/** Shape of the server's PongState as seen by the client (decoded via schema reflection). */
-export interface PlayerState {
+/**
+ * The server's GameState as seen by the client (decoded by schema reflection, so collections are
+ * Map-like and array-like rather than plain objects). Mirrors game-server/src/rooms/GameState.ts.
+ */
+export interface RoomPlayer {
 	name: string;
-	side: 'left' | 'right';
-	y: number;
-	score: number;
+	color: number;
+	bot: boolean;
 	connected: boolean;
-	wantsRematch: boolean;
+	inMatch: boolean;
+	lives: number;
+	offset: number;
+	lengthScale: number;
+	depth: number;
 }
 
-export interface PongState {
-	width: number;
-	height: number;
-	paddleWidth: number;
-	paddleHeight: number;
-	paddleMargin: number;
-	paddleSpeed: number;
-	ballRadius: number;
-	winningScore: number;
-	phase: 'waiting' | 'countdown' | 'playing' | 'paused' | 'finished';
-	countdown: number;
-	winner: '' | 'left' | 'right';
-	ball: { x: number; y: number };
-	players: Map<string, PlayerState>;
+export interface ArenaRoomState {
+	phase: 'lobby' | 'playing' | 'finished';
+	host: string;
+	winner: string;
+	livesPerPlayer: number;
+	maxPlayers: number;
+	players: Map<string, RoomPlayer>;
+	shapeOffset: number;
+	spans: ArrayLike<number> & Iterable<number>;
+	from: ArrayLike<string> & Iterable<string>;
+	to: ArrayLike<string> & Iterable<string>;
+	morphT: number;
+	ballX: number;
+	ballY: number;
+	ballLive: boolean;
+	serveIn: number;
+	rallyTime: number;
+	cornerScale: Map<string, number>;
+	tuning: string;
 }
 
-export type PongRoom = Room<any, PongState>;
+/** Events the server broadcasts as they happen (see ArenaRoom.handleEvents). */
+export type RoomEvent =
+	| { type: 'goal'; against: string; lastTouch?: string }
+	| { type: 'knockedOut'; player: string }
+	| { type: 'matchOver'; winner: string };
+
+export type ArenaRoom = Room<any, ArenaRoomState>;
 
 const NAME_KEY = 'superpong:name';
 const tokenKey = (code: string) => `superpong:token:${code}`;
@@ -43,9 +60,9 @@ function getClient(): Client {
 }
 
 /** A room joined from the home page, handed to the game page on navigation. */
-let pendingRoom: PongRoom | undefined;
+let pendingRoom: ArenaRoom | undefined;
 
-function remember(room: PongRoom) {
+function remember(room: ArenaRoom) {
 	const save = () => sessionStorage.setItem(tokenKey(room.roomId), room.reconnectionToken);
 	save();
 	room.onReconnect(save);
@@ -73,7 +90,7 @@ export function saveName(name: string) {
 
 /** Create a private lobby that friends join by code. */
 export async function createLobby(): Promise<string> {
-	const room = await getClient().create<PongState>('pong', { name: getSavedName(), private: true });
+	const room = await getClient().create<ArenaRoomState>('arena', { name: getSavedName(), private: true });
 	remember(room);
 	pendingRoom = room;
 	return room.roomId;
@@ -81,7 +98,7 @@ export async function createLobby(): Promise<string> {
 
 /** Join any open public game, or start one and wait for an opponent. */
 export async function quickMatch(): Promise<string> {
-	const room = await getClient().joinOrCreate<PongState>('pong', { name: getSavedName() });
+	const room = await getClient().joinOrCreate<ArenaRoomState>('arena', { name: getSavedName() });
 	remember(room);
 	pendingRoom = room;
 	return room.roomId;
@@ -91,7 +108,7 @@ export async function quickMatch(): Promise<string> {
  * Get a connection to the room with this code: reuse the one the home page just made,
  * resume our seat after a page refresh, or join fresh.
  */
-export async function connect(code: string): Promise<PongRoom> {
+export async function connect(code: string): Promise<ArenaRoom> {
 	if (pendingRoom?.roomId === code) {
 		const room = pendingRoom;
 		pendingRoom = undefined;
@@ -101,7 +118,7 @@ export async function connect(code: string): Promise<PongRoom> {
 	const token = sessionStorage.getItem(tokenKey(code));
 	if (token) {
 		try {
-			const room = await getClient().reconnect<PongState>(token);
+			const room = await getClient().reconnect<ArenaRoomState>(token);
 			remember(room);
 			return room;
 		} catch {
@@ -109,7 +126,7 @@ export async function connect(code: string): Promise<PongRoom> {
 		}
 	}
 
-	const room = await getClient().joinById<PongState>(code, { name: getSavedName() });
+	const room = await getClient().joinById<ArenaRoomState>(code, { name: getSavedName() });
 	remember(room);
 	return room;
 }

@@ -3,35 +3,24 @@
 	import {
 		addPlayer,
 		ballSpeedAt,
-		bumperRadius,
 		createMatch,
 		eliminate,
 		goalCount,
 		goalIndex,
+		matchView,
 		MIN_PLAYERS,
-		paddlesFor,
 		setInput,
-		sideLooks,
-		sideMidAngle,
 		tick,
-		vertices,
-		worldSides,
-		type LaneInput,
 		type MatchState,
-		type Paddle,
-		type PlayerId,
-		type Point,
-		type Side,
-		type SideKind
+		type PlayerId
 	} from '@superpong/engine';
+	import { Camera, drawArena, playerColor, prepareCanvas } from '$lib/arena/renderer';
 
 	const MAX_PLAYERS = 12;
 	const START_PLAYERS = 10;
 	const GOAL_FLASH_MS = 500;
 	/** The player you control; everyone else is a computer player. */
 	const ME = 0;
-	const WALL_COLOR = '#9aa0ad';
-	const BUMPER_COLOR = '#d8dce4';
 
 	// ─── State ────────────────────────────────────────────────────────────────
 
@@ -39,8 +28,6 @@
 	let nextId = START_PLAYERS;
 	/** Goal that was just scored on, for the white flash. */
 	let flash: { playerId: PlayerId; until: number } | undefined;
-	/** Screen rotation that puts your goal on the left. */
-	let viewRotation = 0;
 	const keys = new Set<string>();
 
 	// Reactive copies for the HTML around the canvas (updated only when they change).
@@ -52,6 +39,7 @@
 	let container: HTMLDivElement;
 	let canvas: HTMLCanvasElement;
 	let size = 600;
+	const camera = new Camera(size);
 	let rafId = 0;
 	let lastFrame = 0;
 	let resizeObserver: ResizeObserver | undefined;
@@ -61,11 +49,6 @@
 			players: Array.from({ length: START_PLAYERS }, (_, id) => ({ id, ai: id !== ME })),
 			seed: Math.floor(Math.random() * 2 ** 32)
 		});
-	}
-
-	/** Golden-angle hue steps keep neighbouring players' colors far apart. */
-	function colorOf(id: PlayerId): string {
-		return `hsl(${(Number(id) * 137.508) % 360} 75% 58%)`;
 	}
 
 	// ─── Controls ─────────────────────────────────────────────────────────────
@@ -97,21 +80,12 @@
 		keys.delete(e.key);
 	}
 
-	/**
-	 * Arrow keys are screen directions; the match wants a direction along your goal. Undo the view
-	 * rotation to find which way along the goal is "up" on screen.
-	 */
-	function myLaneInput(): LaneInput {
-		const up = keys.has('ArrowUp');
-		const down = keys.has('ArrowDown');
-		const screen = up === down ? 0 : up ? -1 : 1; // -1 = up
-		const mine = goalIndex(match.arena.sides, ME);
-		if (screen === 0 || mine < 0) return 0;
-		const side = worldSides(match.shape)[mine];
-		const upX = -Math.sin(viewRotation);
-		const upY = -Math.cos(viewRotation);
-		const upAlongGoal = Math.sign(side.tangent.x * upX + side.tangent.y * upY) || 1;
-		return (-screen * upAlongGoal) as LaneInput;
+	/** Click a goal to eliminate that player. */
+	function onClick(e: MouseEvent) {
+		const rect = canvas.getBoundingClientRect();
+		const p = { x: ((e.clientX - rect.left) / rect.width) * size, y: ((e.clientY - rect.top) / rect.height) * size };
+		const kind = match.arena.sides[camera.sideAt(matchView(match), p)];
+		if (kind?.type === 'goal') eliminate(match, kind.player);
 	}
 
 	// ─── Frame loop ───────────────────────────────────────────────────────────
@@ -122,12 +96,38 @@
 		const dt = lastFrame ? Math.min(now - lastFrame, 50) / 1000 : 0;
 		lastFrame = now;
 
-		setInput(match, ME, myLaneInput());
+		const view = matchView(match);
+		// Keep your goal on the left (if you've been eliminated, the camera stays where it was).
+		let mine = goalIndex(view.to, ME);
+		if (mine < 0) mine = goalIndex(view.from, ME);
+		if (mine >= 0) camera.faceLeft(view.sides[mine]);
+
+		const up = keys.has('ArrowUp');
+		const down = keys.has('ArrowDown');
+		const screen = up === down ? 0 : up ? -1 : 1;
+		setInput(match, ME, mine >= 0 ? camera.laneInput(view.sides[mine], screen) : 0);
+
 		for (const event of tick(match, dt)) {
 			if (event.type === 'goal') flash = { playerId: event.against, until: now + GOAL_FLASH_MS };
 		}
 		syncHud();
-		render(now);
+
+		camera.size = size;
+		const ctx = prepareCanvas(canvas, size);
+		if (!ctx) return;
+		drawArena({
+			ctx,
+			camera,
+			view: matchView(match),
+			ball: match.ball,
+			ballLive: match.ballLive,
+			color: (id) => playerColor(Number(id)),
+			label: (id) => {
+				const goals = match.players.get(id)?.conceded ?? 0;
+				return `P${Number(id) + 1}${id === ME ? ' (you)' : ''}${goals ? ` · ${goals}` : ''}`;
+			},
+			flashing: (id) => !!flash && flash.playerId === id && now < flash.until
+		});
 	}
 
 	/** Copy the bits of match state the HTML shows into Svelte variables, only when they change. */
@@ -144,170 +144,6 @@
 				: `Ball speed ×${(ballSpeedAt(match.rallyTime, tuning) / tuning.ballSpeed).toFixed(2)}`;
 		if (text !== clockText) clockText = text;
 		if (speedingUp !== left <= 0) speedingUp = left <= 0;
-	}
-
-	// ─── Rendering ────────────────────────────────────────────────────────────
-
-	function sameLook(a: SideKind<PlayerId>, b: SideKind<PlayerId>) {
-		return a.type === b.type && (a.type !== 'goal' || (b.type === 'goal' && a.player === b.player));
-	}
-
-	/** World (unit circle, origin-centered) → screen pixels, rotated so your goal is on the left. */
-	function toScreen(p: Point): Point {
-		const R = size * 0.4;
-		const c = Math.cos(viewRotation);
-		const s = Math.sin(viewRotation);
-		return { x: size / 2 + (p.x * c - p.y * s) * R, y: size / 2 + (p.x * s + p.y * c) * R };
-	}
-
-	function updateViewRotation(from: SideKind<PlayerId>[], to: SideKind<PlayerId>[]) {
-		let mine = goalIndex(to, ME);
-		if (mine < 0) mine = goalIndex(from, ME);
-		// If you've been eliminated the view just stays where it was.
-		if (mine >= 0) viewRotation = Math.PI - sideMidAngle(match.shape, mine);
-	}
-
-	function line(ctx: CanvasRenderingContext2D, a: Point, b: Point) {
-		const sa = toScreen(a);
-		const sb = toScreen(b);
-		ctx.beginPath();
-		ctx.moveTo(sa.x, sa.y);
-		ctx.lineTo(sb.x, sb.y);
-		ctx.stroke();
-	}
-
-	function drawSide(
-		ctx: CanvasRenderingContext2D,
-		side: Side,
-		kind: SideKind<PlayerId>,
-		paddle: Paddle | undefined,
-		alpha: number,
-		px: number,
-		now: number
-	) {
-		if (kind.type === 'none' || alpha <= 0) return;
-		ctx.globalAlpha = alpha;
-		ctx.lineCap = 'butt';
-
-		if (kind.type === 'wall') {
-			ctx.strokeStyle = WALL_COLOR;
-			ctx.lineWidth = 6 * (px / 240);
-			line(ctx, side.a, side.b);
-			return;
-		}
-
-		const id = kind.player;
-		const color = colorOf(id);
-		const flashing = flash && flash.playerId === id && now < flash.until;
-
-		// Goal line (flashes white when scored on)
-		ctx.strokeStyle = flashing ? '#ffffff' : color;
-		ctx.lineWidth = (flashing ? 10 : 4) * (px / 240);
-		line(ctx, side.a, side.b);
-
-		// Paddle
-		if (paddle) {
-			ctx.strokeStyle = color;
-			ctx.lineWidth = match.tuning.paddleRadius * 2 * px;
-			ctx.lineCap = 'round';
-			line(ctx, paddle.a, paddle.b);
-		}
-
-		// Label just outside the goal: name and goals let in
-		const at = toScreen({ x: side.mid.x - side.normal.x * 0.09, y: side.mid.y - side.normal.y * 0.09 });
-		const goals = match.players.get(id)?.conceded ?? 0;
-		ctx.fillStyle = color;
-		ctx.font = `bold ${Math.max(11, 14 * (px / 240))}px Arial, sans-serif`;
-		ctx.textAlign = 'center';
-		ctx.textBaseline = 'middle';
-		ctx.fillText(`P${Number(id) + 1}${id === ME ? ' (you)' : ''}${goals ? ` · ${goals}` : ''}`, at.x, at.y);
-	}
-
-	function render(now: number) {
-		const ctx = canvas?.getContext('2d');
-		if (!ctx) return;
-
-		const dpr = window.devicePixelRatio || 1;
-		if (canvas.width !== Math.round(size * dpr)) {
-			canvas.width = canvas.height = Math.round(size * dpr);
-		}
-		ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-		ctx.clearRect(0, 0, size, size);
-
-		const px = size * 0.4; // pixels per world unit
-		const { from, to, t } = sideLooks(match);
-		updateViewRotation(from, to);
-
-		const sides = worldSides(match.shape);
-		const verts = vertices(match.shape, { x: 0, y: 0 }, 1);
-
-		// Arena floor
-		ctx.beginPath();
-		verts.map(toScreen).forEach((v, i) => (i ? ctx.lineTo(v.x, v.y) : ctx.moveTo(v.x, v.y)));
-		ctx.closePath();
-		ctx.fillStyle = '#1b1e24';
-		ctx.fill();
-
-		// Sides: mid-morph, each side cross-fades from how it looked to how it will look.
-		const fromPaddles = paddlesFor(match, from, sides);
-		const toPaddles = paddlesFor(match, to, sides);
-		sides.forEach((side, i) => {
-			if (sameLook(from[i], to[i])) {
-				drawSide(ctx, side, to[i], toPaddles[i], 1, px, now);
-			} else {
-				drawSide(ctx, side, from[i], fromPaddles[i], 1 - t, px, now);
-				drawSide(ctx, side, to[i], toPaddles[i], t, px, now);
-			}
-		});
-		ctx.globalAlpha = 1;
-
-		// Bumpers between neighbouring goals. They grow or shrink when they appear or disappear.
-		verts.forEach((v, i) => {
-			const r = (bumperRadius(match, from, i) * (1 - t) + bumperRadius(match, to, i) * t) * px;
-			if (r <= 0.5) return;
-			const s = toScreen(v);
-			ctx.beginPath();
-			ctx.arc(s.x, s.y, r, 0, Math.PI * 2);
-			ctx.fillStyle = BUMPER_COLOR;
-			ctx.fill();
-			ctx.lineWidth = 2 * (px / 240);
-			ctx.strokeStyle = WALL_COLOR;
-			ctx.stroke();
-		});
-
-		// Ball (dimmed while waiting to be served)
-		const b = toScreen(match.ball);
-		ctx.globalAlpha = match.ballLive ? 1 : 0.35;
-		ctx.fillStyle = '#ffffff';
-		ctx.beginPath();
-		ctx.arc(b.x, b.y, match.tuning.ballRadius * px, 0, Math.PI * 2);
-		ctx.fill();
-		ctx.globalAlpha = 1;
-	}
-
-	/** Click a goal to eliminate that player. */
-	function onClick(e: MouseEvent) {
-		const rect = canvas.getBoundingClientRect();
-		const p = { x: ((e.clientX - rect.left) / rect.width) * size, y: ((e.clientY - rect.top) / rect.height) * size };
-		let best = -1;
-		let bestDist = Infinity;
-		worldSides(match.shape).forEach((s, i) => {
-			const d = distanceToSegment(p, toScreen(s.a), toScreen(s.b));
-			if (d < bestDist) {
-				bestDist = d;
-				best = i;
-			}
-		});
-		const kind = match.arena.sides[best];
-		if (kind?.type === 'goal' && bestDist < 40 * (size / 600)) eliminate(match, kind.player);
-	}
-
-	function distanceToSegment(p: Point, a: Point, b: Point) {
-		const dx = b.x - a.x;
-		const dy = b.y - a.y;
-		const len2 = dx * dx + dy * dy || 1;
-		const k = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2));
-		return Math.hypot(p.x - (a.x + k * dx), p.y - (a.y + k * dy));
 	}
 
 	/** As big as the page allows, while still fitting on screen under the controls. */
