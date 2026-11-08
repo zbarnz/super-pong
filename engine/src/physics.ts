@@ -130,7 +130,7 @@ export function paddleFor(side: Side, ends: GoalEnds, offset: number): Paddle {
 }
 
 /** Launch the ball from the center toward the middle of side `target`, give or take 20°. */
-export function serve(ball: Ball, target: Side, speed = BALL_SPEED, random: () => number = Math.random) {
+export function serve(ball: Ball, target: Side, speed = BALL_SPEED, random: () => number = Math.random): void {
 	const base = Math.atan2(target.mid.y, target.mid.x);
 	const angle = base + (random() - 0.5) * ((40 * Math.PI) / 180);
 	ball.x = 0;
@@ -150,27 +150,40 @@ function reflect(ball: Ball, nx: number, ny: number) {
 	}
 }
 
+/** Something the ball bounced off during a step. */
+export interface Hit {
+	kind: 'paddle' | 'bumper' | 'wall';
+	/** Side index for paddles (the goal it guards) and walls; vertex index for bumpers. */
+	index: number;
+}
+
 export interface StepResult {
 	/** Index of the goal side the ball went through, if any. */
 	goal?: number;
-	hit?: 'paddle' | 'bumper' | 'wall';
+	/** Every bounce this step, in order. */
+	hits: Hit[];
+}
+
+/** Everything the ball can collide with, plus how it should move. */
+export interface BallWorld<P> {
+	shape: Shape;
+	kinds: SideKind<P>[];
+	/** `paddles[i]` guards side i (undefined for walls and empty sides). */
+	paddles: (Paddle | undefined)[];
+	/** Speed the ball travels at (see `ballSpeedAt`). Bounces change its direction, never its speed. */
+	speed: number;
+	/** Random source for the stuck-ball rescue. Pass a seeded one for repeatable matches. */
+	random?: () => number;
 }
 
 /**
- * Advance the ball by `dt` seconds. `paddles[i]` is the paddle guarding side i (undefined for walls).
- * The ball moves at `speed` (see `ballSpeedAt`); bounces change its direction, never its speed.
- * Sub-steps keep a fast ball from tunnelling through thin paddles.
+ * Advance the ball by `dt` seconds. Sub-steps keep a fast ball from tunnelling through thin
+ * paddles. Stops early (returning `goal`) as soon as the ball is fully past a goal line.
  */
-export function stepBall<P>(
-	ball: Ball,
-	dt: number,
-	shape: Shape,
-	kinds: SideKind<P>[],
-	paddles: (Paddle | undefined)[],
-	speed: number = Math.hypot(ball.vx, ball.vy)
-): StepResult {
+export function stepBall<P>(ball: Ball, dt: number, world: BallWorld<P>): StepResult {
+	const { shape, kinds, paddles, speed, random = Math.random } = world;
 	const sides = worldSides(shape);
-	const corners = vertices(shape, ORIGIN, 1).filter((_, i) => hasBumper(kinds, i));
+	const bumpers = vertices(shape, ORIGIN, 1).flatMap((c, i) => (hasBumper(kinds, i) ? [{ c, i }] : []));
 	const r = BALL_RADIUS;
 	const current = Math.hypot(ball.vx, ball.vy);
 	if (current > 1e-9) {
@@ -179,7 +192,7 @@ export function stepBall<P>(
 	}
 	const steps = Math.max(1, Math.ceil((speed * dt) / (r * 0.5)));
 	const h = dt / steps;
-	let hit: StepResult['hit'];
+	const hits: Hit[] = [];
 
 	for (let s = 0; s < steps; s++) {
 		ball.sincePaddle = (ball.sincePaddle ?? Infinity) + h;
@@ -195,31 +208,31 @@ export function stepBall<P>(
 			const d = dot(ball.x - side.a.x, ball.y - side.a.y, side.normal.x, side.normal.y);
 			if (kind.type === 'wall') {
 				if (d < r) {
+					if (dot(ball.vx, ball.vy, side.normal.x, side.normal.y) < 0) hits.push({ kind: 'wall', index: i });
 					reflect(ball, side.normal.x, side.normal.y);
 					ball.x += side.normal.x * (r - d);
 					ball.y += side.normal.y * (r - d);
 					ball.jam++;
-					hit = 'wall';
 				}
 			} else if (d < -r) {
-				return { goal: i, hit };
+				return { goal: i, hits };
 			}
 		}
 
 		// Bumpers: plain circular reflection.
 		const br = BUMPER_RADIUS;
-		for (const c of corners) {
+		for (const { c, i } of bumpers) {
 			const dx = ball.x - c.x;
 			const dy = ball.y - c.y;
 			const dist = Math.hypot(dx, dy);
 			if (dist < r + br && dist > 1e-9) {
 				const nx = dx / dist;
 				const ny = dy / dist;
+				if (dot(ball.vx, ball.vy, nx, ny) < 0) hits.push({ kind: 'bumper', index: i });
 				reflect(ball, nx, ny);
 				ball.x = c.x + nx * (r + br);
 				ball.y = c.y + ny * (r + br);
 				ball.jam++;
-				hit = 'bumper';
 			}
 		}
 
@@ -249,13 +262,12 @@ export function stepBall<P>(
 				if (facing && !pinched) {
 					const along = dot(ball.x - p.center.x, ball.y - p.center.y, side.tangent.x, side.tangent.y);
 					const angle = clamp(along / (p.half + PADDLE_RADIUS), -1, 1) * MAX_BOUNCE_ANGLE;
-					const v = speed;
-					ball.vx = (side.normal.x * Math.cos(angle) + side.tangent.x * Math.sin(angle)) * v;
-					ball.vy = (side.normal.y * Math.cos(angle) + side.tangent.y * Math.sin(angle)) * v;
+					ball.vx = (side.normal.x * Math.cos(angle) + side.tangent.x * Math.sin(angle)) * speed;
+					ball.vy = (side.normal.y * Math.cos(angle) + side.tangent.y * Math.sin(angle)) * speed;
 				} else {
 					reflect(ball, nx, ny);
 				}
-				hit = 'paddle';
+				hits.push({ kind: 'paddle', index: i });
 			}
 			// Even if the ball was already moving away, a paddle sliding into it pushes it aside.
 			ball.x = qx + nx * (r + PADDLE_RADIUS);
@@ -265,39 +277,12 @@ export function stepBall<P>(
 
 		if (ball.jam > JAM_LIMIT) {
 			// Wedged: head back toward the center (give or take 15°) to break free.
-			const angle = Math.atan2(-ball.y, -ball.x) + (Math.random() - 0.5) * ((30 * Math.PI) / 180);
+			const angle = Math.atan2(-ball.y, -ball.x) + (random() - 0.5) * ((30 * Math.PI) / 180);
 			ball.vx = Math.cos(angle) * speed;
 			ball.vy = Math.sin(angle) * speed;
 			ball.jam = 0;
 			ball.sincePaddle = Infinity;
 		}
 	}
-	return { hit };
-}
-
-/**
- * Simple computer opponent: when the ball is heading toward this goal, slide toward where it is
- * along the goal; otherwise drift back to the middle. Slower than a human so it can be beaten.
- *
- * `aim` (-1..1) is where on the paddle it tries to meet the ball. Off-center hits send the ball
- * back at an angle; an AI that always hit dead-center would rally forever in even-sided arenas.
- * Pick a new random aim after every paddle hit.
- */
-export function aiOffset(
-	side: Side,
-	ends: GoalEnds,
-	offset: number,
-	ball: Ball,
-	dt: number,
-	aim = 0,
-	skill = 0.7
-): number {
-	const travel = paddleTravel(side, ends);
-	if (travel < 1e-6) return 0;
-	const incoming = dot(ball.vx, ball.vy, side.normal.x, side.normal.y) < 0;
-	const half = (side.length * PADDLE_FRACTION) / 2;
-	const ballAlong = dot(ball.x - side.mid.x, ball.y - side.mid.y, side.tangent.x, side.tangent.y);
-	const target = incoming ? clamp((ballAlong - aim * half) / travel, -1, 1) : 0;
-	const maxStep = (PADDLE_SPEED * skill * dt) / travel;
-	return offset + clamp(target - offset, -maxStep, maxStep);
+	return { hits };
 }

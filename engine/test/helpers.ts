@@ -1,31 +1,17 @@
 import {
 	ballSpeedAt,
 	createArena,
-	goalEnds,
-	aiOffset,
-	paddleFor,
-	serve,
-	stepBall,
+	createMatch,
+	tick,
 	vertices,
 	worldSides,
 	type Arena,
-	type Ball,
+	type MatchState,
 	type Point,
 	type Shape
 } from '../src';
 
-/** Small seeded PRNG (mulberry32) so simulations are repeatable. */
-export function seededRandom(seed: number): () => number {
-	let a = seed >>> 0;
-	return () => {
-		a = (a + 0x6d2b79f5) >>> 0;
-		let t = a;
-		t = Math.imul(t ^ (t >>> 15), t | 1);
-		t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-	};
-}
-
+export const DT = 1 / 60;
 const ORIGIN = { x: 0, y: 0 };
 
 /** True if two shapes put every vertex in the same place. */
@@ -35,12 +21,8 @@ export function sameShape(a: Shape, b: Shape, eps = 1e-6): boolean {
 	return va.length === vb.length && va.every((p, i) => Math.hypot(p.x - vb[i].x, p.y - vb[i].y) < eps);
 }
 
-export function sideLengths(shape: Shape): number[] {
-	return worldSides(shape).map((s) => s.length);
-}
-
 export function isRegular(shape: Shape, eps = 1e-9): boolean {
-	const lengths = sideLengths(shape);
+	const lengths = worldSides(shape).map((s) => s.length);
 	return lengths.every((l) => Math.abs(l - lengths[0]) < eps);
 }
 
@@ -59,34 +41,38 @@ export function segmentGap(p: { a: Point; b: Point }, q: { a: Point; b: Point },
 	return best;
 }
 
+export function arenaOf(players: number): Arena<number> {
+	return createArena(Array.from({ length: players }, (_, i) => i));
+}
+
+export function aiMatch(players: number, seed = 1): MatchState {
+	return createMatch({ players: Array.from({ length: players }, (_, id) => ({ id, ai: true })), seed });
+}
+
+/** Tick a match for `seconds`, returning nothing; for setting up state in tests. */
+export function run(state: MatchState, seconds: number) {
+	for (let i = 0; i < Math.round(seconds / DT); i++) tick(state, DT);
+}
+
 export interface SimStats {
 	goals: number;
 	paddleHits: number;
 	bumperHits: number;
 	wallHits: number;
-	/** Ball left the arena somewhere that isn't a goal, or got far outside it. */
+	/** The ball got well outside the arena without scoring. */
 	escapes: number;
 	nans: number;
 	/** Highest paddle-hit rate seen in any rally over 10s long; a trapped ball shows up as 10+/s. */
 	worstHitRate: number;
 	/** Largest difference between the ball's speed and the speed it should have. */
 	speedError: number;
+	/** Goals whose `lastTouch` wasn't the most recent paddle hit (should be 0). */
+	wrongLastTouch: number;
 }
 
-/**
- * Computer-vs-computer match on a fixed arena, the same way the test page runs it:
- * every paddle is AI-driven, aims are re-rolled after each paddle hit, and the rally clock
- * resets after each goal.
- */
-export function simulate(arena: Arena<number>, seconds: number, seed = 1): SimStats {
-	const random = seededRandom(seed);
-	const dt = 1 / 60;
-	const sides = worldSides(arena.shape);
-	const ends = arena.sides.map((_, i) => goalEnds(arena.sides, i));
-	const goals = arena.sides.flatMap((k, i) => (k.type === 'goal' ? [i] : []));
-	const offsets = new Map<number, number>();
-	const aims = new Map<number, number>();
-	const ball: Ball = { x: 0, y: 0, vx: 0, vy: 0 };
+/** Computer-vs-computer match through the real match loop. */
+export function simulate(players: number, seconds: number, seed = 1): SimStats {
+	const state = aiMatch(players, seed);
 	const stats: SimStats = {
 		goals: 0,
 		paddleHits: 0,
@@ -95,56 +81,40 @@ export function simulate(arena: Arena<number>, seconds: number, seed = 1): SimSt
 		escapes: 0,
 		nans: 0,
 		worstHitRate: 0,
-		speedError: 0
+		speedError: 0,
+		wrongLastTouch: 0
 	};
-
-	let serves = 0;
-	let rally = 0;
 	let rallyHits = 0;
-	serve(ball, sides[goals[0]], ballSpeedAt(0), random);
+	let lastHitter: number | string | undefined;
 
-	for (let frame = 0; frame < seconds / dt; frame++) {
-		rally += dt;
-		const speed = ballSpeedAt(rally);
-		arena.sides.forEach((k, i) => {
-			if (k.type !== 'goal') return;
-			const id = k.player;
-			offsets.set(id, aiOffset(sides[i], ends[i], offsets.get(id) ?? 0, ball, dt, aims.get(id) ?? 0));
-		});
-		const paddles = arena.sides.map((k, i) =>
-			k.type === 'goal' ? paddleFor(sides[i], ends[i], offsets.get(k.player) ?? 0) : undefined
-		);
-
-		const result = stepBall(ball, dt, arena.shape, arena.sides, paddles, speed);
-
+	for (let frame = 0; frame < seconds / DT; frame++) {
+		for (const e of tick(state, DT)) {
+			if (e.type === 'paddleHit') {
+				stats.paddleHits++;
+				rallyHits++;
+				lastHitter = e.player;
+			} else if (e.type === 'bumperHit') stats.bumperHits++;
+			else if (e.type === 'wallHit') stats.wallHits++;
+			else if (e.type === 'serve') lastHitter = undefined;
+			else if (e.type === 'goal') {
+				stats.goals++;
+				rallyHits = 0;
+				if (e.lastTouch !== lastHitter) stats.wrongLastTouch++;
+			}
+		}
+		const { ball } = state;
 		if (!Number.isFinite(ball.x + ball.y + ball.vx + ball.vy)) {
 			stats.nans++;
 			break;
 		}
-		stats.speedError = Math.max(stats.speedError, Math.abs(Math.hypot(ball.vx, ball.vy) - speed));
-		if (result.hit === 'bumper') stats.bumperHits++;
-		if (result.hit === 'wall') stats.wallHits++;
-		if (result.hit === 'paddle') {
-			stats.paddleHits++;
-			rallyHits++;
-			for (const k of arena.sides) if (k.type === 'goal') aims.set(k.player, (random() * 2 - 1) * 0.8);
-		}
-		if (rally > 10) stats.worstHitRate = Math.max(stats.worstHitRate, rallyHits / rally);
-
-		if (result.goal !== undefined) {
-			if (arena.sides[result.goal].type !== 'goal') stats.escapes++;
-			stats.goals++;
-			rally = 0;
-			rallyHits = 0;
-			serve(ball, sides[goals[++serves % goals.length]], ballSpeedAt(0), random);
-		} else if (Math.hypot(ball.x, ball.y) > 1.3) {
+		if (Math.hypot(ball.x, ball.y) > 1.3) {
 			stats.escapes++;
-			serve(ball, sides[goals[0]], ballSpeedAt(0), random);
+			break;
+		}
+		if (state.ballLive) {
+			stats.speedError = Math.max(stats.speedError, Math.abs(Math.hypot(ball.vx, ball.vy) - ballSpeedAt(state.rallyTime)));
+			if (state.rallyTime > 10) stats.worstHitRate = Math.max(stats.worstHitRate, rallyHits / state.rallyTime);
 		}
 	}
 	return stats;
-}
-
-export function arenaOf(players: number): Arena<number> {
-	return createArena(Array.from({ length: players }, (_, i) => i));
 }

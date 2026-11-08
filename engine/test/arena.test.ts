@@ -8,6 +8,7 @@ import {
 	planAdd,
 	planRemove,
 	PONG_ASPECT,
+	randomFn,
 	shapeAt,
 	sideMidAngle,
 	TAU,
@@ -15,7 +16,7 @@ import {
 	type Arena,
 	type SideKind
 } from '../src';
-import { arenaOf, isRegular, sameShape, seededRandom } from './helpers';
+import { arenaOf, isRegular, sameShape } from './helpers';
 
 /** Describe a 2-player court side by side: e.g. "goal:vertical". */
 function courtLayout(arena: Arena<number>): string[] {
@@ -107,7 +108,7 @@ describe('bumpers', () => {
 
 describe('long random sequence of adds and removes', () => {
 	it('always starts each change seamlessly and settles on a regular polygon or a level court', () => {
-		const random = seededRandom(42);
+		const random = randomFn({ rng: 42 });
 		let arena = arenaOf(4);
 		let nextId = 4;
 		for (let i = 0; i < 300; i++) {
