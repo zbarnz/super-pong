@@ -1,36 +1,40 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
-	import { easeInOutCubic, shapeAt, sideMidAngle, vertices, type Point, type Shape, type Side } from '$lib/arena/geometry';
 	import {
-		BUMPER_RADIUS,
-		MIN_PLAYERS,
-		hasBumper,
-		createArena,
-		finish,
-		goalCount,
-		planAdd,
-		planRemove,
-		type Arena,
-		type ArenaChange,
-		type SideKind
-	} from '$lib/arena/arena';
-	import {
+		aiOffset,
 		BALL_RADIUS,
 		BALL_SPEED,
-		SPEEDUP_AFTER,
 		ballSpeedAt,
+		BUMPER_RADIUS,
+		createArena,
+		easeInOutCubic,
+		finish,
+		goalCount,
+		goalEnds,
+		hasBumper,
+		MIN_PLAYERS,
 		PADDLE_RADIUS,
 		PADDLE_SPEED,
-		aiOffset,
-		goalEnds,
 		paddleFor,
 		paddleTravel,
+		planAdd,
+		planRemove,
 		serve,
+		shapeAt,
+		sideMidAngle,
+		SPEEDUP_AFTER,
 		stepBall,
+		vertices,
 		worldSides,
+		type Arena,
+		type ArenaChange,
 		type Ball,
-		type Paddle
-	} from '$lib/arena/physics';
+		type Paddle,
+		type Point,
+		type Shape,
+		type Side,
+		type SideKind
+	} from '@superpong/engine';
 
 	const MAX_PLAYERS = 12;
 	const START_PLAYERS = 10;

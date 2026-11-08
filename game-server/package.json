@@ -11,7 +11,8 @@
   "dependencies": {
     "@colyseus/core": "^0.18.27",
     "@colyseus/schema": "^5.0.45",
-    "@colyseus/ws-transport": "^0.18.4"
+    "@colyseus/ws-transport": "^0.18.4",
+    "@superpong/engine": "*"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",

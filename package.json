@@ -2,11 +2,17 @@
   "name": "superpong",
   "private": true,
   "scripts": {
-    "setup": "npm install && npm --prefix frontend install && npm --prefix game-server install",
     "db": "docker compose up -d",
-    "dev": "concurrently -n web,game -c magenta,green \"npm --prefix frontend run dev\" \"npm --prefix game-server run dev\""
+    "dev": "concurrently -n web,game -c magenta,green \"npm -w frontend run dev\" \"npm -w game-server run dev\"",
+    "test": "npm -w engine test",
+    "check": "npm -w engine run check && npm -w frontend run check && npm -w game-server run check"
   },
   "devDependencies": {
     "concurrently": "^9.1.0"
-  }
+  },
+  "workspaces": [
+    "engine",
+    "frontend",
+    "game-server"
+  ]
 }
