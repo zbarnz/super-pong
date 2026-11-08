@@ -1,0 +1,6 @@
+- remove barriers
+- spin shape
+- draw on arena
+- shrink opponents
+- free roam (move your player freely around the arena)
+- extra ball

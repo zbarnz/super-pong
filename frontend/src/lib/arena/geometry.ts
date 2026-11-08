@@ -85,6 +85,19 @@ export interface Side {
 	tangent: Point;
 	/** Unit vector pointing into the arena. */
 	normal: Point;
+	/** Interior angle of the arena at `a` and at `b`. */
+	angleA: number;
+	angleB: number;
+}
+
+/**
+ * Interior angle at vertex `i`. For a polygon inscribed in a circle it's π minus half the arc
+ * covered by the two sides meeting there. That formula stays well-behaved while a side
+ * collapses to zero length.
+ */
+export function interiorAngle(shape: Shape, i: number): number {
+	const n = shape.spans.length;
+	return Math.PI - (shape.spans[(i - 1 + n) % n] + shape.spans[i]) / 2;
 }
 
 export function sides(shape: Shape, center: Point, radius: number): Side[] {
@@ -100,7 +113,16 @@ export function sides(shape: Shape, center: Point, radius: number): Side[] {
 		// a side collapses to zero length, when the tangent no longer means anything.
 		const toCenter = { x: center.x - mid.x, y: center.y - mid.y };
 		const d = Math.hypot(toCenter.x, toCenter.y) || 1;
-		return { a, b, mid, length, tangent, normal: { x: toCenter.x / d, y: toCenter.y / d } };
+		return {
+			a,
+			b,
+			mid,
+			length,
+			tangent,
+			normal: { x: toCenter.x / d, y: toCenter.y / d },
+			angleA: interiorAngle(shape, i),
+			angleB: interiorAngle(shape, (i + 1) % v.length)
+		};
 	});
 }
 

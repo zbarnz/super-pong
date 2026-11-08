@@ -43,7 +43,7 @@ const WALL: SideKind<never> = { type: 'wall' };
 const NONE: SideKind<never> = { type: 'none' };
 
 /** Bumper radius as a fraction of the arena's circumradius. */
-export const BUMPER_RADIUS = 0.05;
+export const BUMPER_RADIUS = 0.031;
 
 /**
  * Whether vertex `v` (between side v-1 and side v) has a round bumper. Bumpers sit between two
