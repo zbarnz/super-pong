@@ -2,7 +2,6 @@
 	import { onDestroy, onMount } from 'svelte';
 	import {
 		addPlayer,
-		ballSpeedAt,
 		createMatch,
 		eliminate,
 		goalCount,
@@ -15,6 +14,7 @@
 		type PlayerId
 	} from '@superpong/engine';
 	import { Camera, drawArena, playerColor, prepareCanvas } from '$lib/arena/renderer';
+	import SpeedClock from '$lib/arena/SpeedClock.svelte';
 
 	const MAX_PLAYERS = 12;
 	const START_PLAYERS = 10;
@@ -33,8 +33,7 @@
 	// Reactive copies for the HTML around the canvas (updated only when they change).
 	let players = START_PLAYERS;
 	let busy = false;
-	let clockText = '';
-	let speedingUp = false;
+	let rallyTime = 0;
 
 	let container: HTMLDivElement;
 	let canvas: HTMLCanvasElement;
@@ -135,15 +134,7 @@
 		const count = goalCount(match.arena);
 		if (count !== players) players = count;
 		if (busy !== !!match.morph) busy = !!match.morph;
-
-		const { tuning } = match;
-		const left = Math.ceil(tuning.speedupAfter - match.rallyTime);
-		const text =
-			left > 0
-				? `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`
-				: `Ball speed ×${(ballSpeedAt(match.rallyTime, tuning) / tuning.ballSpeed).toFixed(2)}`;
-		if (text !== clockText) clockText = text;
-		if (speedingUp !== left <= 0) speedingUp = left <= 0;
+		rallyTime = match.rallyTime;
 	}
 
 	/** As big as the page allows, while still fitting on screen under the controls. */
@@ -187,10 +178,7 @@
 		Click a goal to eliminate that player. With 2 players left the arena becomes a classic pong court.
 	</p>
 
-	<div class="clock" class:speeding={speedingUp} title="Each rally the ball keeps the same speed for a minute, then slowly speeds up. Resets after every score.">
-		{#if !speedingUp}<span class="label">Speed-up in</span>{/if}
-		{clockText}
-	</div>
+	<SpeedClock {rallyTime} tuning={match.tuning} />
 
 	<div class="arena" bind:this={container}>
 		<!-- svelte-ignore a11y-click-events-have-key-events a11y-no-noninteractive-element-interactions -->
@@ -275,25 +263,6 @@
 		width: 100%;
 		display: flex;
 		justify-content: center;
-	}
-
-	.clock {
-		text-align: center;
-		font-size: 1.6rem;
-		font-weight: bold;
-		font-variant-numeric: tabular-nums;
-		margin-bottom: 8px;
-	}
-
-	.clock .label {
-		font-size: 0.9rem;
-		font-weight: normal;
-		opacity: 0.7;
-		margin-right: 6px;
-	}
-
-	.clock.speeding {
-		color: var(--secondary-color);
 	}
 
 	canvas {

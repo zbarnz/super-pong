@@ -17,6 +17,7 @@
 	} from '@superpong/engine';
 	import { connect, forget, type ArenaRoom, type ArenaRoomState, type RoomEvent } from '$lib/game/client';
 	import { Camera, drawArena, playerColor, prepareCanvas } from '$lib/arena/renderer';
+	import SpeedClock from '$lib/arena/SpeedClock.svelte';
 
 	export let data: { code: string };
 
@@ -62,6 +63,7 @@
 	let maxPlayers = 12;
 	let countdown = 0;
 	let winnerName = '';
+	let rallyTime = 0;
 	let toast = '';
 	let toastTimer: ReturnType<typeof setTimeout> | undefined;
 	let lobbySignature = '';
@@ -122,6 +124,7 @@
 			phase = s.phase;
 		}
 		maxPlayers = s.maxPlayers || 12;
+		if (s.rallyTime !== rallyTime) rallyTime = s.rallyTime;
 		const next = !s.ballLive && s.serveIn > 0.9 && s.phase === 'playing' ? Math.ceil(s.serveIn) : 0;
 		if (next !== countdown) countdown = next;
 		const winner = s.winner ? (s.players.get(s.winner)?.name ?? 'Someone') : '';
@@ -380,6 +383,7 @@
 			{/if}
 		</section>
 	{:else}
+		{#if phase === 'playing'}<SpeedClock {rallyTime} {tuning} />{/if}
 		<div class="arena" bind:this={container}>
 			<canvas bind:this={canvas} style="width: {size}px; height: {size}px" />
 			{#if countdown || phase === 'finished' || toast}
