@@ -48,8 +48,12 @@ export interface CircleCollider {
 }
 
 /**
- * A segment with rounded ends. With `aim`, it's a paddle: a ball hitting its face is sent back at
- * an angle that depends on where it struck, like classic pong. Without, it just reflects.
+ * A segment with rounded ends. With `aim`, it's a paddle: a ball hitting either face is sent back
+ * at an angle that depends on where it struck, like classic pong. Without, it just reflects.
+ *
+ * `prevA`/`prevB` are where the ends were at the start of this step, for capsules that move
+ * (paddles). Bounces then use the paddle's own speed at the point of contact, and a paddle that
+ * moves past the ball's center in one step can't leave the ball behind it.
  */
 export interface CapsuleCollider {
 	shape: 'capsule';
@@ -58,6 +62,8 @@ export interface CapsuleCollider {
 	b: Point;
 	radius: number;
 	aim?: { center: Point; half: number; normal: Point; tangent: Point };
+	prevA?: Point;
+	prevB?: Point;
 }
 
 export type Collider = HalfPlaneCollider | CircleCollider | CapsuleCollider;
@@ -107,27 +113,48 @@ export function serve(ball: Ball, target: Side, speed: number, random: () => num
 }
 
 /**
- * Velocity of the ball relative to a surface at the ball's position, when the arena spins at
- * `spin` rad/s about the origin (a point p on a rotating surface moves at spin × p).
+ * Velocity of a surface at the ball's position: the arena spinning at `spin` rad/s about the
+ * origin (a point p on it moves at spin × p), plus any motion of its own (a moving paddle).
  */
-function relative(ball: Ball, spin: number) {
-	return { x: ball.vx + spin * ball.y, y: ball.vy - spin * ball.x };
+function surfaceVelocity(ball: Ball, spin: number, own?: Point): Point {
+	return { x: -spin * ball.y + (own?.x ?? 0), y: spin * ball.x + (own?.y ?? 0) };
 }
 
-/** How fast the ball is approaching a surface with normal (nx, ny); negative = moving into it. */
-function approach(ball: Ball, nx: number, ny: number, spin: number): number {
-	const v = relative(ball, spin);
-	return dot(v.x, v.y, nx, ny);
+/** How fast the ball is approaching a surface with normal (nx, ny) moving at `s`; negative = into it. */
+function approach(ball: Ball, nx: number, ny: number, s: Point): number {
+	return dot(ball.vx - s.x, ball.vy - s.y, nx, ny);
 }
 
-/** Reflect `ball` off a (possibly moving) surface with normal (nx, ny), if it's moving into it. */
-function reflect(ball: Ball, nx: number, ny: number, spin = 0) {
-	const v = relative(ball, spin);
-	const vn = dot(v.x, v.y, nx, ny);
+/** Reflect `ball` off a surface with normal (nx, ny) moving at `s`, if it's moving into it. */
+function reflect(ball: Ball, nx: number, ny: number, s: Point = { x: 0, y: 0 }) {
+	const rx = ball.vx - s.x;
+	const ry = ball.vy - s.y;
+	const vn = dot(rx, ry, nx, ny);
 	if (vn < 0) {
-		ball.vx = v.x - 2 * vn * nx - spin * ball.y;
-		ball.vy = v.y - 2 * vn * ny + spin * ball.x;
+		ball.vx = rx - 2 * vn * nx + s.x;
+		ball.vy = ry - 2 * vn * ny + s.y;
 	}
+}
+
+/** How a moving capsule moved this step, worked out once per step. */
+interface CapsuleMotion {
+	va: Point;
+	vb: Point;
+	/** Which side of the paddle line the ball started the step on (1 / -1), or 0 if off its ends. */
+	keepSide: number;
+}
+
+function capsuleMotion(c: CapsuleCollider, ball: Ball, dt: number): CapsuleMotion | undefined {
+	if (!c.prevA || !c.prevB || dt <= 0) return undefined;
+	const va = { x: (c.a.x - c.prevA.x) / dt, y: (c.a.y - c.prevA.y) / dt };
+	const vb = { x: (c.b.x - c.prevB.x) / dt, y: (c.b.y - c.prevB.y) / dt };
+	const ex = c.prevB.x - c.prevA.x;
+	const ey = c.prevB.y - c.prevA.y;
+	const len2 = ex * ex + ey * ey;
+	if (len2 < 1e-12) return { va, vb, keepSide: 0 };
+	const k = dot(ball.x - c.prevA.x, ball.y - c.prevA.y, ex, ey) / len2;
+	const side = Math.sign(dot(ball.x - c.prevA.x, ball.y - c.prevA.y, -ey, ex));
+	return { va, vb, keepSide: k > 0 && k < 1 ? side : 0 };
 }
 
 /**
@@ -145,6 +172,13 @@ export function stepBall(ball: Ball, dt: number, opts: StepOptions): StepResult 
 	const steps = Math.max(1, Math.ceil((speed * dt) / (r * 0.5)));
 	const h = dt / steps;
 	const hits: ColliderTag[] = [];
+	const motions = new Map<CapsuleCollider, CapsuleMotion>();
+	for (const c of colliders) {
+		if (c.shape !== 'capsule') continue;
+		const m = capsuleMotion(c, ball, dt);
+		if (m) motions.set(c, m);
+	}
+	const moving = spin !== 0 || [...motions.values()].some((m) => m.va.x || m.va.y || m.vb.x || m.vb.y);
 
 	for (let s = 0; s < steps; s++) {
 		ball.sincePaddle = (ball.sincePaddle ?? Infinity) + h;
@@ -158,8 +192,9 @@ export function stepBall(ball: Ball, dt: number, opts: StepOptions): StepResult 
 				if (c.response === 'goal') {
 					if (d < -r) return { goal: c.tag, hits };
 				} else if (d < r) {
-					if (approach(ball, c.normal.x, c.normal.y, spin) < 0) hits.push(c.tag);
-					reflect(ball, c.normal.x, c.normal.y, spin);
+					const sv = surfaceVelocity(ball, spin);
+					if (approach(ball, c.normal.x, c.normal.y, sv) < 0) hits.push(c.tag);
+					reflect(ball, c.normal.x, c.normal.y, sv);
 					ball.x += c.normal.x * (r - d);
 					ball.y += c.normal.y * (r - d);
 					ball.jam++;
@@ -171,18 +206,19 @@ export function stepBall(ball: Ball, dt: number, opts: StepOptions): StepResult 
 				if (dist < r + c.radius && dist > 1e-9) {
 					const nx = dx / dist;
 					const ny = dy / dist;
-					if (approach(ball, nx, ny, spin) < 0) hits.push(c.tag);
-					reflect(ball, nx, ny, spin);
+					const sv = surfaceVelocity(ball, spin);
+					if (approach(ball, nx, ny, sv) < 0) hits.push(c.tag);
+					reflect(ball, nx, ny, sv);
 					ball.x = c.center.x + nx * (r + c.radius);
 					ball.y = c.center.y + ny * (r + c.radius);
 					ball.jam++;
 				}
 			} else {
-				collideCapsule(ball, c, r, speed, tuning, hits, spin);
+				collideCapsule(ball, c, r, speed, tuning, hits, spin, motions.get(c));
 			}
 		}
 
-		if (spin !== 0) {
+		if (moving) {
 			// Bouncing off a moving surface changes the ball's speed; keep it at the rally speed.
 			const v = Math.hypot(ball.vx, ball.vy);
 			if (v > 1e-9) {
@@ -210,42 +246,70 @@ function collideCapsule(
 	speed: number,
 	tuning: Tuning,
 	hits: ColliderTag[],
-	spin: number
+	spin: number,
+	motion?: CapsuleMotion
 ) {
 	const ex = c.b.x - c.a.x;
 	const ey = c.b.y - c.a.y;
 	const len2 = ex * ex + ey * ey || 1;
-	const k = clamp(dot(ball.x - c.a.x, ball.y - c.a.y, ex, ey) / len2, 0, 1);
+	const rawK = dot(ball.x - c.a.x, ball.y - c.a.y, ex, ey) / len2;
+	const k = clamp(rawK, 0, 1);
 	const qx = c.a.x + ex * k;
 	const qy = c.a.y + ey * k;
 	const dx = ball.x - qx;
 	const dy = ball.y - qy;
 	const dist = Math.hypot(dx, dy);
-	if (dist >= r + c.radius || dist < 1e-9) return;
+	const reach = r + c.radius;
 
-	const nx = dx / dist;
-	const ny = dy / dist;
-	if (approach(ball, nx, ny, spin) < 0) {
+	let nx: number;
+	let ny: number;
+	// A moving paddle that jumped past the ball's center this step: put the ball back on the side
+	// it started on, instead of letting it pop out the back.
+	const len = Math.sqrt(len2);
+	const mx = -ey / len;
+	const my = ex / len;
+	const sideNow = dot(dx, dy, mx, my);
+	if (motion?.keepSide && rawK > 0 && rawK < 1 && Math.sign(sideNow) !== motion.keepSide && Math.abs(sideNow) < reach + 0.05) {
+		nx = mx * motion.keepSide;
+		ny = my * motion.keepSide;
+	} else {
+		if (dist >= reach || dist < 1e-9) return;
+		nx = dx / dist;
+		ny = dy / dist;
+	}
+
+	// The paddle's own velocity where the ball touches it (moving and turning), plus any arena spin.
+	const own = motion
+		? { x: motion.va.x + (motion.vb.x - motion.va.x) * k, y: motion.va.y + (motion.vb.y - motion.va.y) * k }
+		: undefined;
+	const sv = surfaceVelocity(ball, spin, own);
+	if (approach(ball, nx, ny, sv) < 0) {
 		const aim = c.aim;
 		if (aim) {
-			const facing = dot(nx, ny, aim.normal.x, aim.normal.y) > 0.5;
+			// Either face aims: a paddle turned right round works just the same from its other side.
+			const f = dot(nx, ny, aim.normal.x, aim.normal.y);
+			const face = f >= 0 ? 1 : -1;
+			const facing = Math.abs(f) > 0.5;
 			const pinched = (ball.sincePaddle ?? Infinity) < tuning.reboundWindow;
 			ball.sincePaddle = 0;
 			if (facing && !pinched) {
-				const along = dot(ball.x - aim.center.x, ball.y - aim.center.y, aim.tangent.x, aim.tangent.y);
+				const tx = aim.tangent.x * face;
+				const ty = aim.tangent.y * face;
+				const fx = aim.normal.x * face;
+				const fy = aim.normal.y * face;
+				const along = dot(ball.x - aim.center.x, ball.y - aim.center.y, tx, ty);
 				const angle = clamp(along / (aim.half + c.radius), -1, 1) * tuning.maxBounceAngle;
-				ball.vx = (aim.normal.x * Math.cos(angle) + aim.tangent.x * Math.sin(angle)) * speed;
-				ball.vy = (aim.normal.y * Math.cos(angle) + aim.tangent.y * Math.sin(angle)) * speed;
+				ball.vx = (fx * Math.cos(angle) + tx * Math.sin(angle)) * speed;
+				ball.vy = (fy * Math.cos(angle) + ty * Math.sin(angle)) * speed;
 			} else {
-				reflect(ball, nx, ny, spin);
+				reflect(ball, nx, ny, sv);
 			}
 		} else {
-			reflect(ball, nx, ny, spin);
+			reflect(ball, nx, ny, sv);
 		}
 		hits.push(c.tag);
 	}
-	// Even if the ball was already moving away, a moving capsule (a paddle) sliding into it pushes it aside.
-	ball.x = qx + nx * (r + c.radius);
-	ball.y = qy + ny * (r + c.radius);
+	ball.x = qx + nx * reach;
+	ball.y = qy + ny * reach;
 	ball.jam = (ball.jam ?? 0) + 1;
 }

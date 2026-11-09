@@ -104,7 +104,7 @@ export function aiRoamTarget({ ctx, pose, ball, targets }: RoamAiInput): { along
 
 		// Face the paddle toward where we want the ball to go, then put its center so the ball hits dead on.
 		const goal = bestAim(p, targets);
-		const angle = goal ? faceAngle(side, goal, p, Math.min(tuning.roamMaxAngle, ROAM_AI.maxAimAngle)) : 0;
+		const angle = goal ? faceAngle(side, goal, p, ROAM_AI.maxAimAngle) : 0;
 		const nx = side.normal.x * Math.cos(angle) - side.normal.y * Math.sin(angle);
 		const ny = side.normal.x * Math.sin(angle) + side.normal.y * Math.cos(angle);
 		const center = { x: p.x - nx * reach, y: p.y - ny * reach };

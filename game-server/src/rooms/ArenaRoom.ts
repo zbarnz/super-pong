@@ -25,7 +25,8 @@ const MAX_PLAYERS = 12;
 /** Goals a player can let in before being knocked out. The engine supports any number. */
 const LIVES = 1;
 const TICK_RATE = 60;
-const PATCH_RATE = 30;
+/** State updates per second. Faster updates let clients draw the ball closer to real time (less "through my paddle"). */
+const PATCH_RATE = 60;
 /** Seconds before the first serve of a match. */
 const START_COUNTDOWN = 3;
 /** A dropped player's seat is held this long; a bot plays for them meanwhile. */

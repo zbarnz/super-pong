@@ -78,23 +78,64 @@ describe('Free Roam: moving anywhere', () => {
 });
 
 describe('Free Roam: turning (Q/E)', () => {
-	it('turns the paddle up to the limit, and the ball comes off its face at that angle', () => {
+	it('turns all the way round, either way', () => {
 		const state = match(4);
 		roam(state, 0);
 		hold(state, 0, 0.3, 0, 1); // out a bit so there's room to turn
-		hold(state, 0, 1, 0, 0, 1);
-		expect(pose(state, 0).angle).toBeCloseTo(state.tuning.roamMaxAngle, 9);
-		hold(state, 0, 0.2, 0, 0, -1);
-		const angle = pose(state, 0).angle;
-		expect(angle).toBeLessThan(state.tuning.roamMaxAngle);
+		for (const dir of [1, -1] as LaneInput[]) {
+			let turned = 0;
+			let last = pose(state, 0).angle;
+			setInput(state, 0, 0, 0, dir);
+			for (let i = 0; i < 2.5 / DT; i++) {
+				tick(state, DT);
+				const a = pose(state, 0).angle;
+				turned += Math.atan2(Math.sin(a - last), Math.cos(a - last));
+				last = a;
+			}
+			setInput(state, 0, 0, 0, 0);
+			expect(Math.abs(turned)).toBeGreaterThan(2 * Math.PI); // more than a full circle
+			expect(Math.sign(turned)).toBe(dir);
+			expect(Math.abs(pose(state, 0).angle)).toBeLessThanOrEqual(Math.PI); // kept in range
+		}
+	});
 
-		// Fire the ball straight at the middle of the turned paddle: it leaves along the paddle's face normal.
+	it.each([0.4, Math.PI - 0.4, Math.PI])('both faces aim: turned %f rad, a dead-center hit leaves along the face it hit', (angle) => {
+		const state = match(4);
+		roam(state, 0);
+		hold(state, 0, 0.3, 0, 1);
+		pose(state, 0).angle = angle;
 		const p = paddlesFor(state, state.arena.sides)[0]!;
-		const ball = { x: p.center.x + p.normal.x * 0.3, y: p.center.y + p.normal.y * 0.3, vx: -p.normal.x, vy: -p.normal.y };
-		const colliders = [{ shape: 'capsule' as const, tag: { type: 'paddle' as const, side: 0 }, a: p.a, b: p.b, radius: state.tuning.paddleRadius, aim: { center: p.center, half: p.half, normal: p.normal, tangent: p.tangent } }];
-		for (let i = 0; i < 30; i++) stepBall(ball, DT, { colliders, speed: 1 });
-		const out = Math.atan2(ball.vy, ball.vx);
-		expect(Math.abs(Math.atan2(Math.sin(out - Math.atan2(p.normal.y, p.normal.x)), Math.cos(out - Math.atan2(p.normal.y, p.normal.x))))).toBeLessThan(0.05);
+		for (const face of [1, -1]) {
+			const n = { x: p.normal.x * face, y: p.normal.y * face };
+			const ball = { x: p.center.x + n.x * 0.3, y: p.center.y + n.y * 0.3, vx: -n.x, vy: -n.y };
+			const colliders = [{ shape: 'capsule' as const, tag: { type: 'paddle' as const, side: 0 }, a: p.a, b: p.b, radius: state.tuning.paddleRadius, aim: { center: p.center, half: p.half, normal: p.normal, tangent: p.tangent } }];
+			for (let i = 0; i < 30; i++) stepBall(ball, DT, { colliders, speed: 1 });
+			expect(ball.vx * n.x + ball.vy * n.y).toBeCloseTo(1, 2); // straight back out of that face
+		}
+	});
+
+	it('a paddle charging at the ball never lets it through', () => {
+		let behind = 0;
+		for (let trial = 0; trial < 64; trial++) {
+			const state = match(4);
+			roam(state, 0, 1e9);
+			run(state, state.config.serveDelay + 0.1);
+			Object.assign(pose(state, 0), { along: 0, depth: 0.35, angle: 0 });
+			const p = paddlesFor(state, state.arena.sides)[0]!;
+			const off = ((trial % 8) - 3.5) * 0.03;
+			const dist = 0.04 + (trial >> 3) * 0.015;
+			Object.assign(state.ball, {
+				x: p.center.x + p.normal.x * dist + p.tangent.x * off,
+				y: p.center.y + p.normal.y * dist + p.tangent.y * off,
+				vx: -p.normal.x * 0.85,
+				vy: -p.normal.y * 0.85
+			});
+			setInput(state, 0, 0, 1, 0); // charge forward into it
+			run(state, 0.4);
+			const q = paddlesFor(state, state.arena.sides)[0]!;
+			if ((state.ball.x - q.center.x) * q.normal.x + (state.ball.y - q.center.y) * q.normal.y < 0) behind++;
+		}
+		expect(behind).toBe(0); // the old physics let it through in 3 of these
 	});
 
 	it('when it ends, the paddle glides home: back on its goal line and straight', () => {

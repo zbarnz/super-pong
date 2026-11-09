@@ -6,7 +6,7 @@
  *  - out of the zone directly in front of each enemy goal: `tuning.roamEnemyZone` deep, across the
  *    middle `ENEMY_ZONE_WIDTH` of the goal (the corners between goals stay open),
  *  - off the bumpers,
- *  - turned no more than `tuning.roamMaxAngle` either way.
+ * It can turn all the way round (both faces of a paddle aim the ball).
  * Moves that would break a rule slide along it instead, the way a character slides along a wall.
  */
 import type { SideKind } from './arena';
@@ -52,7 +52,6 @@ const SAMPLES = 8;
 /** Whether a roaming paddle at `pose` breaks no rules. */
 export function roamValid(ctx: RoamContext, pose: PaddlePose): boolean {
 	const { tuning } = ctx;
-	if (Math.abs(pose.angle) > tuning.roamMaxAngle + 1e-9) return false;
 	const p = paddleFor(ctx.sides[ctx.mine], ctx.ends, pose, tuning);
 	const r = tuning.paddleRadius;
 
@@ -96,7 +95,7 @@ export function roamStep(ctx: RoamContext, pose: PaddlePose, delta: RoamDelta): 
 	const base: PaddlePose = { ...pose, along };
 	if (!roamValid(ctx, base)) return recover(ctx, base, Math.max(Math.abs(delta.along), Math.abs(delta.depth)));
 
-	const clampAngle = (a: number) => Math.max(-tuning.roamMaxAngle, Math.min(tuning.roamMaxAngle, a));
+	const clampAngle = wrapAngle;
 	const tries: [number, number, number][] = [
 		[1, 1, 1],
 		[1, 1, 0],
@@ -121,13 +120,23 @@ export function roamStep(ctx: RoamContext, pose: PaddlePose, delta: RoamDelta): 
 	return base;
 }
 
-/** The lane position a roaming paddle returns to: on its goal line, straight, as close as the lane allows. */
+/**
+ * The lane position a roaming paddle returns to: on its goal line, straight, as close as the lane
+ * allows. "Straight" is whichever of 0 or half a turn is nearer: a paddle looks and plays the same
+ * either way round, so it never spins further than a quarter turn to get home.
+ */
 export function homePose(ctx: RoamContext, pose: PaddlePose): { along: number; depth: number; angle: number } {
 	const { tuning } = ctx;
 	const lane: PaddlePose = { ...pose, depth: tuning.paddleInset, angle: 0, along: undefined };
 	const travel = paddleTravel(ctx.sides[ctx.mine], ctx.ends, lane, tuning);
 	const along = pose.along ?? 0;
-	return { along: Math.max(-travel, Math.min(travel, along)), depth: tuning.paddleInset, angle: 0 };
+	const straight = Math.round(pose.angle / Math.PI) * Math.PI;
+	return { along: Math.max(-travel, Math.min(travel, along)), depth: tuning.paddleInset, angle: straight };
+}
+
+/** An angle in (-π, π]. */
+export function wrapAngle(a: number): number {
+	return Math.atan2(Math.sin(a), Math.cos(a));
 }
 
 /** Step `pose` toward `target` by at most `step` (world units) and `turn` (radians). Ignores the roam rules. */

@@ -31,7 +31,7 @@
 	export let data: { code: string };
 
 	/** Render this far behind the newest snapshot so there are always two to interpolate between. */
-	const INTERP_DELAY_MS = 70;
+	const INTERP_DELAY_MS = 45;
 	/** A ball jump this large between snapshots is a serve or reset, not motion: snap instead of sliding. */
 	const TELEPORT_DISTANCE = 0.3;
 	const GOAL_FLASH_MS = 500;
@@ -259,6 +259,8 @@
 	// ─── Interpolation ────────────────────────────────────────────────────────
 
 	const lerp = (a: number, b: number, k: number) => a + (b - a) * k;
+	/** Blend two angles the short way round (a paddle crossing half a turn shouldn't spin backwards). */
+	const lerpAngle = (a: number, b: number, k: number) => a + Math.atan2(Math.sin(b - a), Math.cos(b - a)) * k;
 
 	/** The arena as of `INTERP_DELAY_MS` ago, blended between the two snapshots around that time. */
 	function interpolated(now: number): Snapshot | undefined {
@@ -284,7 +286,7 @@
 					...pb,
 					offset: lerp(pa.offset, pb.offset, k),
 					depth: lerp(pa.depth, pb.depth, k),
-					angle: lerp(pa.angle, pb.angle, k),
+					angle: lerpAngle(pa.angle, pb.angle, k),
 					along: pa.along !== undefined && pb.along !== undefined ? lerp(pa.along, pb.along, k) : pb.along
 				});
 			}
@@ -403,7 +405,7 @@
 						...predicted,
 						along: lerp(predicted.along ?? serverMine.along, serverMine.along, ease),
 						depth: lerp(predicted.depth, serverMine.depth, ease),
-						angle: lerp(predicted.angle, serverMine.angle, ease)
+						angle: lerpAngle(predicted.angle, serverMine.angle, ease)
 					};
 				}
 			} else if (serverMine.along !== undefined) {

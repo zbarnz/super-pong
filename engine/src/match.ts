@@ -293,6 +293,7 @@ export function tick(state: MatchState, dt: number): MatchEvent[] {
 	const spin = stepSpin(state, dt);
 	const sides = worldSides(state.shape);
 	const kinds = state.arena.sides;
+	const before = paddlesFor(state, kinds, sides);
 	movePaddles(state, sides, dt);
 
 	if (!state.ballLive) {
@@ -309,7 +310,7 @@ export function tick(state: MatchState, dt: number): MatchEvent[] {
 	state.rallyTime += dt;
 	const from = { x: state.ball.x, y: state.ball.y };
 	const result = stepBall(state.ball, dt, {
-		colliders: buildColliders(state, sides),
+		colliders: buildColliders(state, sides, before),
 		speed: ballSpeedAt(state.rallyTime, state.tuning),
 		tuning: state.tuning,
 		random: randomFn(state),
@@ -402,8 +403,8 @@ function movePaddles(state: MatchState, sides: Side[], dt: number) {
 			const home = homePose(ctx, pose);
 			const next = glide(pose, home, t.paddleSpeed * dt, t.roamTurnSpeed * dt);
 			if (next.along === home.along && next.depth === home.depth && next.angle === home.angle) {
-				const travel = paddleTravel(side, ends, { ...next, along: undefined }, t);
-				player.paddle = { ...next, along: undefined, offset: travel > 0 ? home.along / travel : 0 };
+				const travel = paddleTravel(side, ends, { ...next, along: undefined, angle: 0 }, t);
+				player.paddle = { ...next, along: undefined, angle: 0, offset: travel > 0 ? home.along / travel : 0 };
 			} else {
 				player.paddle = next;
 			}
@@ -437,7 +438,12 @@ function aimTargets(state: MatchState, mine: number, sides: Side[]): AimTarget[]
  * Everything the ball can hit right now, in the order it's checked: sides (walls bounce, goal
  * lines score), bumpers, paddles, then obstacles.
  */
-export function buildColliders(state: MatchState, sides: Side[] = worldSides(state.shape)): Collider[] {
+export function buildColliders(
+	state: MatchState,
+	sides: Side[] = worldSides(state.shape),
+	/** Paddles as they were at the start of this tick, so moving paddles hit the ball properly. */
+	before?: (Paddle | undefined)[]
+): Collider[] {
 	const kinds = state.arena.sides;
 	const colliders: Collider[] = [];
 
@@ -467,7 +473,9 @@ export function buildColliders(state: MatchState, sides: Side[] = worldSides(sta
 			b: p.b,
 			radius: state.tuning.paddleRadius,
 			// The paddle's own facing, so a turned paddle aims its returns.
-			aim: { center: p.center, half: p.half, normal: p.normal, tangent: p.tangent }
+			aim: { center: p.center, half: p.half, normal: p.normal, tangent: p.tangent },
+			prevA: before?.[i]?.a,
+			prevB: before?.[i]?.b
 		});
 	});
 

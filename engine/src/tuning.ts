@@ -24,9 +24,8 @@ export interface Tuning {
 	paddleSpeed: number;
 	/** Free Roam: how far in front of each enemy goal is off limits to a roaming paddle. */
 	roamEnemyZone: number;
-	/** Free Roam: how fast a paddle turns (rad/s) and how far it can turn either way from its goal line. */
+	/** Free Roam: how fast a paddle turns (rad/s). It can turn all the way round. */
 	roamTurnSpeed: number;
-	roamMaxAngle: number;
 
 	bumperRadius: number;
 
@@ -61,7 +60,6 @@ export const DEFAULT_TUNING: Readonly<Tuning> = Object.freeze({
 	paddleSpeed: 1.3,
 	roamEnemyZone: 0.16,
 	roamTurnSpeed: 3,
-	roamMaxAngle: (75 * Math.PI) / 180,
 
 	bumperRadius: 0.031,
 
