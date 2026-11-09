@@ -189,27 +189,43 @@ describe('bots', () => {
 		expect(painted(state)).toBeGreaterThan(0.5);
 	});
 
-	it("block: a ring sitting on the ball's path", () => {
-		const { points, ball, effect } = botPainting('block', 2, true);
+	it("block: a half circle across the ball's path, bulging away from the ball", () => {
+		const { state, ball, effect } = botPainting('block', 2, true);
 		expect(effect.paint!.plan!.style).toBe('block');
-		const c = centroid(points);
-		const radii = points.map((p) => Math.hypot(p.x - c.x, p.y - c.y));
-		expect(Math.max(...radii) - Math.min(...radii)).toBeLessThan(0.02); // round
-		expect(Math.min(...radii)).toBeGreaterThan(0.04);
-		// The ring's center is on the line the ball was travelling along when the bot planned it.
+		const segs = state.powerups.paint;
+		const pts = [segs[0].a, ...segs.map((s) => s.b)];
+		const length = painted(state);
+		const first = pts[0];
+		const last = pts[pts.length - 1];
+		// A half circle: the chord across its ends is 2r against an arc of πr.
+		expect(Math.hypot(last.x - first.x, last.y - first.y) / length).toBeCloseTo(2 / Math.PI, 1);
+		// Its middle sits on the line the ball was travelling, ahead of it...
+		let d = length / 2;
+		let mid = pts[0];
+		for (let k = 1; k < pts.length; k++) {
+			const l = Math.hypot(pts[k].x - pts[k - 1].x, pts[k].y - pts[k - 1].y);
+			if (d <= l) {
+				mid = { x: pts[k - 1].x + ((pts[k].x - pts[k - 1].x) * d) / l, y: pts[k - 1].y + ((pts[k].y - pts[k - 1].y) * d) / l };
+				break;
+			}
+			d -= l;
+		}
 		const speed = Math.hypot(ball.vx, ball.vy);
-		const offLine = Math.abs((c.x - ball.x) * ball.vy - (c.y - ball.y) * ball.vx) / speed;
-		expect(offLine).toBeLessThan(0.03);
-		expect((c.x - ball.x) * ball.vx + (c.y - ball.y) * ball.vy).toBeGreaterThan(0); // ahead of the ball
+		expect(Math.abs((mid.x - ball.x) * ball.vy - (mid.y - ball.y) * ball.vx) / speed).toBeLessThan(0.03);
+		expect((mid.x - ball.x) * ball.vx + (mid.y - ball.y) * ball.vy).toBeGreaterThan(0);
+		// ...and bulges away from the ball (a cup): the middle is further from the ball than the ends are.
+		const ends = { x: (first.x + last.x) / 2, y: (first.y + last.y) / 2 };
+		expect(Math.hypot(mid.x - ball.x, mid.y - ball.y)).toBeGreaterThan(Math.hypot(ends.x - ball.x, ends.y - ball.y));
 	});
 
-	it('smiley: a face (head, two eyes, a smile) near the middle', () => {
+	it('smiley: two eyes and a big smile near the middle, no circle round it', () => {
 		const { effect, points } = botPainting('smiley');
-		expect(effect.paint!.plan!.strokes).toHaveLength(4);
+		expect(effect.paint!.plan!.strokes).toHaveLength(3); // left eye, right eye, smile
 		const c = centroid(points);
-		expect(Math.hypot(c.x, c.y)).toBeLessThan(0.25); // middle, give or take the random offset
-		const headRadius = Math.max(...points.map((p) => Math.hypot(p.x - c.x, p.y - c.y)));
-		expect(headRadius).toBeGreaterThan(0.05);
+		expect(Math.hypot(c.x, c.y)).toBeLessThan(0.3); // middle, give or take the random offset
+		// Big: the face spans a good chunk of the arena (the old one with a head was ~0.3 across).
+		const span = Math.max(...points.map((p) => Math.hypot(p.x - c.x, p.y - c.y))) * 2;
+		expect(span).toBeGreaterThan(0.3);
 	});
 
 	it('scribble: a wandering line using most of the ink', () => {

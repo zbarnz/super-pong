@@ -6,8 +6,8 @@
  * painted. Paint outside the area doesn't appear: the pen lifts and a new stroke starts when it
  * comes back in. Paint fades away `PAINT.lifetime` seconds after it's laid down.
  *
- * Bots pick a style each time (`BotPaintStyle`): a shield in front of their goal, a round block in
- * the ball's path, a smiley face in the middle, or a scribble. They draw it progressively, stroke
+ * Bots pick a style each time (`BotPaintStyle`): a shield in front of their goal, a half-circle
+ * block in the ball's path, a smiley face in the middle, or a scribble. They draw it progressively, stroke
  * by stroke, so you can watch it appear.
  */
 import type { MatchEvent, MatchState, PlayerId } from './match';
@@ -248,46 +248,46 @@ function planShield(state: MatchState, id: PlayerId, ink: number): Point[][] | u
 }
 
 /**
- * Block: a ring on the ball's path. It's drawn starting from the side facing the ball, so only that
- * half needs to be finished before the ball arrives. Returns undefined if no ring fits in time
- * (e.g. the ball is about to leave the paint area).
+ * Block: a half circle across the ball's path, bulging away from the ball, so it cups the ball and
+ * sends it back. Drawn end to end; the middle (where the ball hits) must be done before the ball
+ * gets there. Returns undefined if none fits in time (e.g. the ball is about to leave the paint area).
  */
 function planBlock(state: MatchState, ink: number): Point[][] | undefined {
 	const ball = state.ball;
 	const speed = Math.hypot(ball.vx, ball.vy);
 	if (speed < 1e-6) return undefined;
-	const facing = Math.atan2(-ball.vy, -ball.vx); // from the ring's center back toward the ball
-	// Biggest ring that fits; smaller ones fit in tighter spots and finish sooner.
-	for (const size of [0.1, 0.075, 0.055]) {
-		const radius = Math.min(size, ink / (2 * Math.PI) - 0.01);
-		if (radius < 0.04) continue;
-		const halfDrawTime = (Math.PI * radius) / PAINT.botPenSpeed;
-		for (let t = halfDrawTime + 0.1; t <= 3; t += 0.05) {
-			const center = { x: ball.x + ball.vx * t, y: ball.y + ball.vy * t };
-			// Start a quarter turn before the ball-facing point and go around, so the half facing the
-			// ball is done first.
-			const ring = arc(center, radius, facing - Math.PI / 2, facing + Math.PI * 1.5, 24);
-			if (ring.every((p) => canPaintAt(state, p))) return [ring];
+	const ahead = Math.atan2(ball.vy, ball.vx); // the way the ball is going: the cup's middle is this side
+	// Biggest half circle that fits; smaller ones fit in tighter spots and finish sooner.
+	for (const size of [0.16, 0.12, 0.09]) {
+		const radius = Math.min(size, ink / Math.PI - 0.01);
+		if (radius < 0.05) continue;
+		const middleDrawn = (Math.PI * radius) / 2 / PAINT.botPenSpeed;
+		// `t`: when the ball reaches the cup's middle, one radius beyond the circle's center.
+		for (let t = middleDrawn + 0.1; t <= 3; t += 0.05) {
+			const middle = { x: ball.x + ball.vx * t, y: ball.y + ball.vy * t };
+			const center = { x: middle.x - Math.cos(ahead) * radius, y: middle.y - Math.sin(ahead) * radius };
+			if (Math.hypot(center.x - ball.x, center.y - ball.y) < radius + 0.05) continue; // ball already inside
+			const half = arc(center, radius, ahead - Math.PI / 2, ahead + Math.PI / 2, 16);
+			if (half.every((p) => canPaintAt(state, p))) return [half];
 		}
 	}
 	return undefined;
 }
 
-/** Smiley: head, two eyes and a smile in the middle of the arena, nudged off-center at random. */
+/** Smiley: two eyes and a big smile in the middle of the arena, nudged off-center at random. */
 function planSmiley(state: MatchState, ink: number): Point[][] | undefined {
 	const offset = { x: (nextRandom(state) - 0.5) * 0.3, y: (nextRandom(state) - 0.5) * 0.3 };
 	for (let scale = 1; scale >= 0.4; scale -= 0.1) {
 		for (const nudge of [1, 0.5, 0]) {
 			const c = { x: offset.x * nudge, y: offset.y * nudge };
-			const r = 0.16 * scale;
+			const r = 0.3 * scale;
 			// Eyes above the middle, smile below (on screen, y points down).
-			const head = circle(c, r, 24);
 			const eye = (dx: number) => [
-				{ x: c.x + dx * r, y: c.y - 0.45 * r },
+				{ x: c.x + dx * r, y: c.y - 0.55 * r },
 				{ x: c.x + dx * r, y: c.y - 0.2 * r }
 			];
-			const smile = arc(c, 0.55 * r, Math.PI * 0.2, Math.PI * 0.8, 10);
-			const strokes = [head, eye(-0.35), eye(0.35), smile];
+			const smile = arc(c, 0.6 * r, Math.PI * 0.15, Math.PI * 0.85, 14);
+			const strokes = [eye(-0.35), eye(0.35), smile];
 			const total = strokes.reduce((sum, st) => sum + polylineLength(st), 0);
 			if (total <= ink && strokes.every((st) => st.every((p) => canPaintAt(state, p)))) return strokes;
 		}
@@ -321,10 +321,6 @@ function planScribble(state: MatchState, ink: number): Point[][] | undefined {
 		length += step;
 	}
 	return points.length > 2 ? [points] : undefined;
-}
-
-function circle(c: Point, r: number, n: number): Point[] {
-	return arc(c, r, 0, Math.PI * 2, n);
 }
 
 function arc(c: Point, r: number, from: number, to: number, n: number): Point[] {
