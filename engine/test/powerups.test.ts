@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+	bubbleLimit,
 	canSpawnAt,
 	createMatch,
 	eliminate,
@@ -76,7 +77,7 @@ describe('spawning over time', () => {
 		const events: MatchEvent[] = [];
 		for (let i = 0; i < 60 / DT; i++) {
 			events.push(...tick(state, DT));
-			expect(state.powerups.bubbles.length).toBeLessThanOrEqual(state.powerupConfig.maxBubbles);
+			expect(state.powerups.bubbles.length).toBeLessThanOrEqual(bubbleLimit(state));
 		}
 		expect(events.filter((e) => e.type === 'bubbleSpawned').length).toBeGreaterThan(3);
 		expect(state.powerups.bubbles.every((b) => b.age < state.powerupConfig.bubbleLifetime)).toBe(true);
@@ -87,6 +88,40 @@ describe('spawning over time', () => {
 		spawnBubble(state);
 		eliminate(state, 1);
 		expect(state.powerups.bubbles).toEqual([]);
+	});
+});
+
+describe('how many bubbles at once', () => {
+	it.each([
+		[2, 1],
+		[3, 2],
+		[4, 2],
+		[5, 3],
+		[8, 4],
+		[12, 6]
+	])('%i players: up to %i, and the field fills to that', (players, limit) => {
+		const state = aiMatch(players, 3, { powerups: { spawnEvery: [0.5, 0.5], bubbleLifetime: 999 } });
+		expect(bubbleLimit(state)).toBe(limit);
+		let most = 0;
+		for (let i = 0; i < 20 / DT; i++) {
+			tick(state, DT);
+			most = Math.max(most, state.powerups.bubbles.length);
+		}
+		expect(most).toBe(limit);
+	});
+
+	it('drops as players are knocked out', () => {
+		const state = aiMatch(6);
+		expect(bubbleLimit(state)).toBe(3);
+		eliminate(state, 0);
+		run(state, state.config.morphDuration + DT);
+		eliminate(state, 1);
+		run(state, state.config.morphDuration + DT);
+		expect(bubbleLimit(state)).toBe(2);
+	});
+
+	it('a fixed number in the config overrides it', () => {
+		expect(bubbleLimit(aiMatch(12, 1, { powerups: { maxBubbles: 1 } }))).toBe(1);
 	});
 });
 

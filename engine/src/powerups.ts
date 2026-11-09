@@ -12,7 +12,7 @@
  *   2. describe what it does in `applyEffects` (or as a one-off in `usePowerup`, or per tick like
  *      `stepSpin`, or by checking for it where it matters like `isRoaming`)
  */
-import { cornerKey, hasBumper } from './arena';
+import { cornerKey, goalCount, hasBumper } from './arena';
 import type { MatchEvent, MatchState, PlayerId } from './match';
 import { PAINT, stepPaint, type PaintProgress, type PaintSegment } from './paint';
 import { worldSides } from './physics';
@@ -52,7 +52,11 @@ export interface PowerupConfig {
 	enabled: boolean;
 	/** Which powerups can spawn. */
 	kinds: PowerupKind[];
-	maxBubbles: number;
+	/**
+	 * Most bubbles on the field at once. Undefined (the default) = half the players still in,
+	 * rounded up (see `bubbleLimit`); set a number to fix it.
+	 */
+	maxBubbles?: number;
 	/** Seconds between spawns, picked at random in this range. */
 	spawnEvery: [number, number];
 	/** Seconds an uncollected bubble lasts. */
@@ -67,7 +71,6 @@ export interface PowerupConfig {
 export const DEFAULT_POWERUP_CONFIG: Readonly<PowerupConfig> = Object.freeze({
 	enabled: true,
 	kinds: POWERUP_KINDS,
-	maxBubbles: 2,
 	spawnEvery: [5, 9] as [number, number],
 	bubbleLifetime: 25,
 	bubbleRadius: 0.06,
@@ -144,6 +147,11 @@ function between(state: Pick<MatchState, 'rng'>, [min, max]: [number, number]): 
 
 // ─── Spawning ────────────────────────────────────────────────────────────────
 
+/** Most bubbles allowed on the field right now: half the players still in, rounded up (unless fixed by config). */
+export function bubbleLimit(state: MatchState): number {
+	return state.powerupConfig.maxBubbles ?? Math.ceil(goalCount(state.arena) / 2);
+}
+
 /**
  * Whether a bubble centered at `p` is allowed: clear of every player's zone (goal line, paddle,
  * and `paddleClearance` in front of it), clear of walls, and not overlapping the ball or another
@@ -200,7 +208,7 @@ export function stepPowerups(state: MatchState, dt: number, from?: { x: number; 
 	pu.spawnIn -= dt;
 	if (pu.spawnIn <= 0 && cfg.enabled) {
 		pu.spawnIn = between(state, cfg.spawnEvery);
-		if (pu.bubbles.length < cfg.maxBubbles) {
+		if (pu.bubbles.length < bubbleLimit(state)) {
 			const b = spawnBubble(state);
 			if (b) events.push({ type: 'bubbleSpawned', id: b.id, kind: b.kind });
 		}
