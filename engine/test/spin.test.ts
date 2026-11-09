@@ -12,51 +12,89 @@ function useSpin(state: MatchState, id: number): MatchEvent[] {
 }
 
 describe('Spin Arena', () => {
-	it('turns the whole arena about one full turn, then comes to rest', () => {
+	/** Run until the spin finishes (or `max` seconds), returning the events. */
+	function untilRest(state: MatchState, max = 30): MatchEvent[] {
+		const events: MatchEvent[] = [];
+		for (let i = 0; i < max / DT && state.powerups.effects.some((e) => e.kind === 'spinArena'); i++) events.push(...tick(state, DT));
+		return events;
+	}
+
+	it('turns the whole arena exactly one full turn and lands back where it started', () => {
 		const state = match();
 		const start = state.arena.shape.offset;
 		useSpin(state, 0);
 		const dir = state.powerups.effects[0].dir!;
-		run(state, 4);
+		run(state, 3);
 		expect(Math.sign(state.arena.shape.offset - start)).toBe(dir);
 		expect(state.shape).toBe(state.arena.shape);
 
-		run(state, 6); // past the 8s effect, plus time to coast to a stop
-		const turned = Math.abs(state.arena.shape.offset - start);
-		expect(turned).toBeGreaterThan(Math.PI * 1.5);
-		expect(turned).toBeLessThan(Math.PI * 2.5);
-		expect(state.powerups.spin.velocity).toBe(0);
-		expect(state.powerups.spin.angle).toBe(0); // camera can ease back
+		const events = untilRest(state);
+		expect(events).toContainEqual({ type: 'effectEnded', kind: 'spinArena', owner: 0 });
+		expect(state.arena.shape.offset - start).toBeCloseTo(dir * 2 * Math.PI, 9); // exactly one turn
+		expect(state.powerups.spin).toEqual({ velocity: 0, angle: 0, target: 0 });
 		expect(state.powerups.effects).toEqual([]);
 	});
 
-	it('speeds up and slows down smoothly (no sudden jumps)', () => {
+	it('speeds up and slows down smoothly, settling gently on the start position', () => {
 		const state = match();
 		useSpin(state, 0);
 		let last = 0;
 		for (let i = 0; i < 12 / DT; i++) {
 			tick(state, DT);
-			expect(Math.abs(state.powerups.spin.velocity - last)).toBeLessThanOrEqual(2.5 * DT + 1e-9);
-			last = state.powerups.spin.velocity;
+			const v = state.powerups.spin.velocity;
+			// Never changes faster than the spin's acceleration, except the final settle from a crawl.
+			const limit = v === 0 ? 0.1 : 2.5 * DT + 1e-9;
+			expect(Math.abs(v - last)).toBeLessThanOrEqual(limit);
+			last = v;
 		}
 	});
 
-	it('using it again while spinning reverses the direction and restarts the timer', () => {
+	it('reversed in the first half of a turn: goes back past the start and all the way round the other way', () => {
 		const state = match();
+		const start = state.arena.shape.offset;
 		useSpin(state, 0);
 		const first = state.powerups.effects[0].dir!;
-		run(state, 3);
-		expect(Math.sign(state.powerups.spin.velocity)).toBe(first);
+		run(state, 2); // well under half a turn
+		expect(Math.abs(state.powerups.spin.angle)).toBeLessThan(Math.PI);
 
-		const events = useSpin(state, 2);
-		expect(events).toEqual([{ type: 'powerupUsed', player: 2, kind: 'spinArena', reversed: true }]);
+		expect(useSpin(state, 2)).toEqual([{ type: 'powerupUsed', player: 2, kind: 'spinArena', reversed: true }]);
 		expect(state.powerups.effects.filter((e) => e.kind === 'spinArena')).toHaveLength(1);
-		expect(state.powerups.effects[0].dir).toBe(-first);
-		expect(state.powerups.effects[0].elapsed).toBe(0);
-
 		run(state, 2);
 		expect(Math.sign(state.powerups.spin.velocity)).toBe(-first); // now turning the other way
-		expect(state.powerups.spin.angle).not.toBe(0); // still the same spin as far as the camera's concerned
+
+		untilRest(state);
+		expect(state.arena.shape.offset - start).toBeCloseTo(-first * 2 * Math.PI, 9); // a full turn the other way
+		expect(state.powerups.spin.angle).toBe(0);
+	});
+
+	it('reversed after half a turn: unwinds back to where it started and stops', () => {
+		const state = match();
+		const start = state.arena.shape.offset;
+		useSpin(state, 0);
+		const first = state.powerups.effects[0].dir!;
+		run(state, 5.5); // past half a turn
+		expect(Math.abs(state.powerups.spin.angle)).toBeGreaterThan(Math.PI);
+
+		useSpin(state, 2);
+		run(state, 2);
+		expect(Math.sign(state.powerups.spin.velocity)).toBe(-first);
+
+		untilRest(state);
+		expect(state.arena.shape.offset).toBeCloseTo(start, 9); // back exactly where it began
+		expect(state.powerups.spin.angle).toBe(0);
+	});
+
+	it('any number of reversals still ends on the starting position', () => {
+		const state = match();
+		const start = state.arena.shape.offset;
+		useSpin(state, 0);
+		for (const wait of [1.5, 3, 0.8, 4]) {
+			run(state, wait);
+			useSpin(state, (wait * 10) % 4);
+		}
+		untilRest(state, 60);
+		const turns = (state.arena.shape.offset - start) / (2 * Math.PI);
+		expect(Math.abs(turns - Math.round(turns))).toBeLessThan(1e-9);
 	});
 
 	it('bubbles turn with the arena and stay in the open area', () => {

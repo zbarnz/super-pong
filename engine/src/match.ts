@@ -187,7 +187,7 @@ export function createMatch({ players, seed = 1, config, tuning, powerups }: Cre
 		time: 0,
 		pendingOut: [],
 		powerupConfig: { ...DEFAULT_POWERUP_CONFIG, ...powerups },
-		powerups: { bubbles: [], effects: [], spin: { velocity: 0, angle: 0 }, paint: [], spawnIn: 0, nextId: 1 }
+		powerups: { bubbles: [], effects: [], spin: { velocity: 0, angle: 0, target: 0 }, paint: [], spawnIn: 0, nextId: 1 }
 	};
 	state.powerups = createPowerupState(state, state.powerupConfig);
 	state.serveIn = state.config.serveDelay;
@@ -290,7 +290,11 @@ export function tick(state: MatchState, dt: number): MatchEvent[] {
 
 	const events: MatchEvent[] = [];
 	applyEffects(state);
-	const spin = stepSpin(state, dt);
+	const spinStep = stepSpin(state, dt);
+	const spin = spinStep.velocity;
+	if (spinStep.finished && spinStep.owner !== undefined) {
+		events.push({ type: 'effectEnded', kind: 'spinArena', owner: spinStep.owner });
+	}
 	const sides = worldSides(state.shape);
 	const kinds = state.arena.sides;
 	const before = paddlesFor(state, kinds, sides);

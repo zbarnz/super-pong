@@ -43,9 +43,10 @@ export const POWERUP_KINDS = Object.keys(POWERUPS) as PowerupKind[];
 const SHRUNK_LENGTH = 0.55;
 /** Seconds an effect takes to fade in and out. */
 const EFFECT_FADE = 0.3;
-/** Spin Arena: top speed (rad/s, about one full turn over the effect) and how fast it speeds up or reverses (rad/s²). */
+/** Spin Arena: top speed (rad/s) and how fast it speeds up, slows down or reverses (rad/s²). */
 const SPIN_RATE = 0.8;
 const SPIN_ACCEL = 2.5;
+const FULL_TURN = Math.PI * 2;
 
 export interface PowerupConfig {
 	/** Whether bubbles spawn. Effects already in play still run (and expire) either way. */
@@ -107,15 +108,20 @@ export interface ActiveEffect {
 	paint?: PaintProgress;
 }
 
-/** The arena's rotation from Spin Arena. */
+/**
+ * The arena's rotation from Spin Arena. A spin always ends with the arena exactly where it started:
+ * it turns to `target`, which is a whole number of turns (one turn, or back to 0 after a reversal).
+ */
 export interface SpinState {
-	/** Current angular velocity, rad/s. Eases toward its target, so spins ramp up, slow down and reverse smoothly. */
+	/** Current angular velocity, rad/s. Ramps up and slows down smoothly to land exactly on `target`. */
 	velocity: number;
 	/**
 	 * Total rotation since the arena was last at rest. Clients use it to hold the camera still while
-	 * the arena spins, then ease back once it stops (when this returns to 0).
+	 * the arena spins. Since spins end on a whole turn, it returns to 0 with no visible jump.
 	 */
 	angle: number;
+	/** Where `angle` is heading: +1 turn, -1 turn, or 0 (unwinding back after a late reversal). */
+	target: number;
 }
 
 export interface PowerupState {
@@ -134,7 +140,7 @@ export function createPowerupState(state: Pick<MatchState, 'rng'>, config: Power
 	return {
 		bubbles: [],
 		effects: [],
-		spin: { velocity: 0, angle: 0 },
+		spin: { velocity: 0, angle: 0, target: 0 },
 		paint: [],
 		spawnIn: between(state, config.spawnEvery),
 		nextId: 1
@@ -254,11 +260,25 @@ export function usePowerup(state: MatchState, id: PlayerId): MatchEvent[] {
 
 	let reversed = false;
 	if (kind === 'spinArena') {
-		// One spin at a time: using it while the arena is already spinning reverses it (and restarts the timer).
+		// One spin at a time. A spin turns the arena a full turn and stops where it started.
+		// Using it while the arena is already spinning reverses it:
+		//  - less than half a turn in: back past the start and a full turn the other way,
+		//  - more than half a turn in: unwind back to the start and stop.
+		const spin = state.powerups.spin;
 		const current = state.powerups.effects.find((e) => e.kind === 'spinArena');
 		reversed = !!current;
-		effect.dir = current ? (current.dir === 1 ? -1 : 1) : nextRandom(state) < 0.5 ? 1 : -1;
+		if (current) {
+			const dir = current.dir ?? 1;
+			effect.dir = dir === 1 ? -1 : 1;
+			const progress = (spin.angle * dir) / FULL_TURN; // how far into the current turn (0..1)
+			spin.target = progress < 0.5 ? effect.dir * FULL_TURN : 0;
+		} else {
+			effect.dir = nextRandom(state) < 0.5 ? 1 : -1;
+			spin.angle = 0;
+			spin.target = effect.dir * FULL_TURN;
+		}
 		state.powerups.effects = state.powerups.effects.filter((e) => e.kind !== 'spinArena');
+		effect.duration = spinTimeLeft(spin);
 	}
 
 	state.powerups.effects.push(effect);
@@ -266,21 +286,38 @@ export function usePowerup(state: MatchState, id: PlayerId): MatchEvent[] {
 	return [{ type: 'powerupUsed', player: id, kind, ...(reversed ? { reversed } : {}) }];
 }
 
+/** Rough seconds until a spin comes to rest (for the effect's countdown). */
+function spinTimeLeft(spin: SpinState): number {
+	return Math.abs(spin.target - spin.angle) / SPIN_RATE + Math.abs(spin.velocity) / SPIN_ACCEL + 0.3;
+}
+
 /**
- * Turn the arena for this tick if Spin Arena is in play: ease the spin speed toward its target,
- * then rotate the arena and everything sitting in it (bubbles, obstacles) about the center.
- * Returns the angular velocity used, for the physics.
+ * Turn the arena for this tick if Spin Arena is in play, and everything sitting in it (bubbles,
+ * paint, obstacles) about the center. The speed ramps up toward `SPIN_RATE`, then slows so the
+ * arena lands exactly on its target: a whole turn, i.e. back where it started. Returns the angular
+ * velocity used (for the physics) and whether the spin just finished.
  */
-export function stepSpin(state: MatchState, dt: number): number {
+export function stepSpin(state: MatchState, dt: number): { velocity: number; finished: boolean; owner?: PlayerId } {
 	const spin = state.powerups.spin;
 	const effect = state.powerups.effects.find((e) => e.kind === 'spinArena');
-	// Full speed while active, easing off over the last moment so it coasts to a stop on time.
-	const target = effect ? (effect.dir ?? 1) * SPIN_RATE * Math.min(1, (effect.duration - effect.elapsed) / 1) : 0;
-	const maxChange = SPIN_ACCEL * dt;
-	spin.velocity += Math.max(-maxChange, Math.min(maxChange, target - spin.velocity));
-	if (Math.abs(spin.velocity) < 1e-9) spin.velocity = 0;
+	if (!effect && spin.velocity === 0 && spin.angle === 0) return { velocity: 0, finished: false };
 
-	const delta = spin.velocity * dt;
+	// Fastest speed that can still stop in time at the target, capped at the spin rate. It plans to
+	// brake a little gentler than it can, so the speed follows the plan right down to a soft stop.
+	const left = spin.target - spin.angle;
+	const want = Math.sign(left) * Math.min(SPIN_RATE, Math.sqrt(2 * SPIN_ACCEL * 0.7 * Math.abs(left)));
+	const maxChange = SPIN_ACCEL * dt;
+	spin.velocity += Math.max(-maxChange, Math.min(maxChange, want - spin.velocity));
+
+	let delta = spin.velocity * dt;
+	let finished = false;
+	if (Math.abs(left) <= Math.abs(delta) + 1e-9 && Math.sign(delta || left) === Math.sign(left)) {
+		// Land exactly on the target: the arena is back where it started.
+		delta = left;
+		finished = true;
+	}
+	if (effect) effect.duration = effect.elapsed + spinTimeLeft(spin);
+
 	if (delta !== 0) {
 		const shape = { offset: state.arena.shape.offset + delta, spans: state.arena.shape.spans };
 		state.arena = { ...state.arena, shape };
@@ -317,10 +354,14 @@ export function stepSpin(state: MatchState, dt: number): number {
 			}
 		}
 		spin.angle += delta;
-	} else if (!effect) {
-		spin.angle = 0; // at rest again
 	}
-	return spin.velocity;
+	if (finished) {
+		spin.velocity = 0;
+		spin.angle = 0;
+		spin.target = 0;
+		state.powerups.effects = state.powerups.effects.filter((e) => e.kind !== 'spinArena');
+	}
+	return { velocity: finished ? 0 : spin.velocity, finished, owner: effect?.owner };
 }
 
 /** How strongly an effect applies right now: fades in when used and out before it ends (0..1). */
