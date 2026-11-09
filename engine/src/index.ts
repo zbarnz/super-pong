@@ -9,3 +9,5 @@ export * from './match';
 export * from './view';
 export * from './powerups';
 export * from './roam';
+export * from './zone';
+export * from './paint';

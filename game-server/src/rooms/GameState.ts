@@ -45,11 +45,29 @@ export const Effect = schema(
 		kind: t.string(),
 		owner: t.string(),
 		/** Seconds left. */
-		remaining: t.float32()
+		remaining: t.float32(),
+		/** Paint: fraction of ink left (0..1). */
+		ink: t.float32()
 	},
 	'Effect'
 );
 export type Effect = SchemaType<typeof Effect>;
+
+/** A painted wall segment (Paint powerup). */
+export const PaintSeg = schema(
+	{
+		id: t.uint32(),
+		owner: t.string(),
+		ax: t.float32(),
+		ay: t.float32(),
+		bx: t.float32(),
+		by: t.float32(),
+		/** Match clock time when it disappears (see `clock`). */
+		expires: t.float32()
+	},
+	'PaintSeg'
+);
+export type PaintSeg = SchemaType<typeof PaintSeg>;
 
 /**
  * Lobby info plus a compact snapshot of the running match. Clients rebuild the arena from the
@@ -87,6 +105,9 @@ export const GameState = schema(
 		/** The match's Tuning as JSON; it rarely changes, and only between ticks. */
 		tuning: t.string(),
 		bubbles: t.array(Bubble),
+		paint: t.array(PaintSeg),
+		/** Seconds since the match began; paint fades by it. */
+		clock: t.float32(),
 		bubbleRadius: t.float32(),
 		/** Spin Arena: rotation since the arena was last at rest (0 = at rest). Clients hold the camera still by this much. */
 		spinAngle: t.float32(),

@@ -51,6 +51,7 @@ import {
 	type PowerupKind,
 	type PowerupState
 } from './powerups';
+import { clearPaint, paintColliders } from './paint';
 import { nextRandom, randomFn } from './rng';
 import { ballSpeedAt, DEFAULT_TUNING, type Tuning } from './tuning';
 
@@ -131,6 +132,8 @@ export interface MatchState {
 	lastTouch?: PlayerId;
 	/** Seeded random state (see rng.ts). */
 	rng: number;
+	/** Seconds since the match began (keeps running through shape changes). */
+	time: number;
 	/** Players to knock out once the current shape change finishes. */
 	pendingOut: PlayerId[];
 	/** Set when the match is over; nothing moves after that. */
@@ -155,7 +158,8 @@ export type MatchEvent =
 	| { type: 'powerupCollected'; player: PlayerId; kind: PowerupKind; x: number; y: number }
 	/** `reversed`: a Spin Arena used while the arena was already spinning, switching its direction. */
 	| { type: 'powerupUsed'; player: PlayerId; kind: PowerupKind; reversed?: boolean }
-	| { type: 'effectEnded'; kind: PowerupKind; owner: PlayerId };
+	| { type: 'effectEnded'; kind: PowerupKind; owner: PlayerId }
+	| { type: 'painted'; player: PlayerId; id: number };
 
 export interface CreateMatchOptions {
 	players: { id: PlayerId; ai?: boolean }[];
@@ -180,9 +184,10 @@ export function createMatch({ players, seed = 1, config, tuning, powerups }: Cre
 		serveIn: 0,
 		rallyTime: 0,
 		rng: seed >>> 0,
+		time: 0,
 		pendingOut: [],
 		powerupConfig: { ...DEFAULT_POWERUP_CONFIG, ...powerups },
-		powerups: { bubbles: [], effects: [], spin: { velocity: 0, angle: 0 }, spawnIn: 0, nextId: 1 }
+		powerups: { bubbles: [], effects: [], spin: { velocity: 0, angle: 0 }, paint: [], spawnIn: 0, nextId: 1 }
 	};
 	state.powerups = createPowerupState(state, state.powerupConfig);
 	state.serveIn = state.config.serveDelay;
@@ -260,8 +265,9 @@ function startMorph(state: MatchState, change: ArenaChange<PlayerId>, kind: Morp
 	state.morph = { change, kind, player, elapsed: 0 };
 	state.shape = change.start;
 	endRally(state);
-	// Bubble spots are only valid for the old shape.
+	// Bubble spots and paint are only valid for the old shape.
 	clearBubbles(state);
+	clearPaint(state);
 	return [{ type: 'morphStart', kind, player }];
 }
 
@@ -279,6 +285,7 @@ function endRally(state: MatchState) {
 /** Advance the match by `dt` seconds. */
 export function tick(state: MatchState, dt: number): MatchEvent[] {
 	if (state.winner !== undefined) return [];
+	state.time += dt;
 	if (state.morph) return stepMorph(state, dt);
 
 	const events: MatchEvent[] = [];
@@ -464,7 +471,7 @@ export function buildColliders(state: MatchState, sides: Side[] = worldSides(sta
 		});
 	});
 
-	colliders.push(...state.obstacles);
+	colliders.push(...state.obstacles, ...paintColliders(state));
 	return colliders;
 }
 

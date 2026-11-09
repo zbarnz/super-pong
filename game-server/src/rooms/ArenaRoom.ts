@@ -7,6 +7,8 @@ import {
 	knockOut,
 	livesLeft,
 	matchSnapshot,
+	paint,
+	PAINT,
 	POWERUP_KINDS,
 	setInput,
 	tick,
@@ -17,7 +19,7 @@ import {
 	type PowerupKind,
 	type SideKind
 } from '@superpong/engine';
-import { Bubble, Effect, GameState, Player } from './GameState.ts';
+import { Bubble, Effect, GameState, PaintSeg, Player } from './GameState.ts';
 
 const MAX_PLAYERS = 12;
 /** Goals a player can let in before being knocked out. The engine supports any number. */
@@ -76,6 +78,18 @@ export class ArenaRoom extends Room<{ state: GameState }> {
 			const { lane, depth, turn = 0 } = msg as { lane?: unknown; depth?: unknown; turn?: unknown };
 			const valid = (v: unknown): v is LaneInput => v === -1 || v === 0 || v === 1;
 			if (valid(lane) && valid(depth) && valid(turn)) setInput(this.match, client.sessionId, lane, depth, turn);
+		});
+		// Paint: { x, y } moves the pen (in arena coordinates), null lifts it.
+		this.onMessage('paint', (client, msg: unknown) => {
+			if (!this.match || this.state.phase !== 'playing') return;
+			if (msg === null) {
+				paint(this.match, client.sessionId, null);
+				return;
+			}
+			const { x, y } = (msg ?? {}) as { x?: unknown; y?: unknown };
+			if (typeof x === 'number' && typeof y === 'number' && Math.abs(x) <= 2 && Math.abs(y) <= 2) {
+				this.handleEvents(paint(this.match, client.sessionId, { x, y }));
+			}
 		});
 		// Host picks which powerups can spawn (between matches).
 		this.onMessage('setPowerups', (client, kinds: unknown) => {
@@ -256,6 +270,17 @@ export class ArenaRoom extends Room<{ state: GameState }> {
 			out.kind = e.kind;
 			out.owner = String(e.owner);
 			out.remaining = Math.max(0, e.duration - e.elapsed);
+			out.ink = e.paint ? e.paint.ink / PAINT.ink : 0;
+		});
+		s.clock = match.time;
+		syncList(s.paint, match.powerups.paint, () => new PaintSeg(), (out, seg) => {
+			out.id = seg.id;
+			out.owner = String(seg.owner);
+			out.ax = seg.a.x;
+			out.ay = seg.a.y;
+			out.bx = seg.b.x;
+			out.by = seg.b.y;
+			out.expires = seg.expires;
 		});
 
 		const sides = match.morph ? match.morph.change.to : match.arena.sides;
@@ -280,8 +305,9 @@ export class ArenaRoom extends Room<{ state: GameState }> {
 }
 
 /**
- * Make a synced list of schema objects match `items` (matched by `id`): add new ones, drop gone
- * ones, update the rest in place so only changed fields go over the wire.
+ * Make a synced list of schema objects match `items` (matched by `id`): drop gone ones, add new
+ * ones, and update the rest in place, so only what changed goes over the wire (paint can have
+ * a hundred segments; adding one shouldn't resend them all).
  */
 function syncList<S extends { id: number }, T extends { id: number }>(
 	list: ArraySchema<S>,
@@ -289,17 +315,22 @@ function syncList<S extends { id: number }, T extends { id: number }>(
 	create: () => S,
 	write: (out: S, item: T) => void
 ) {
-	const sameIds = list.length === items.length && items.every((item, i) => list.at(i)?.id === item.id);
-	if (!sameIds) {
-		list.clear();
-		for (const item of items) {
-			const out = create();
-			write(out, item);
-			list.push(out);
-		}
-		return;
+	const byId = new Map(items.map((item) => [item.id, item]));
+	for (let i = list.length - 1; i >= 0; i--) {
+		if (!byId.has(list.at(i)!.id)) list.splice(i, 1);
 	}
-	items.forEach((item, i) => write(list.at(i)!, item));
+	const have = new Set<number>();
+	for (let i = 0; i < list.length; i++) {
+		const out = list.at(i)!;
+		have.add(out.id);
+		write(out, byId.get(out.id)!);
+	}
+	for (const item of items) {
+		if (have.has(item.id)) continue;
+		const out = create();
+		write(out, item);
+		list.push(out);
+	}
 }
 
 /** Make a synced array equal `values`, touching only what changed. */

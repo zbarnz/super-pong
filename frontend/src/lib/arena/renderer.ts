@@ -38,6 +38,15 @@ export class Camera {
 		};
 	}
 
+	/** Canvas pixels → world coordinates (the inverse of `toScreen`). */
+	toWorld(p: Point): Point {
+		const c = Math.cos(this.rotation);
+		const s = Math.sin(this.rotation);
+		const x = (p.x - this.size / 2) / this.scale;
+		const y = (p.y - this.size / 2) / this.scale;
+		return { x: x * c + y * s, y: -x * s + y * c };
+	}
+
 	/** Rotate so `side` sits on the left of the screen (its midpoint angle maps to π). */
 	faceLeft(side: Side) {
 		this.rotation = Math.PI - Math.atan2(side.mid.y, side.mid.x);
@@ -74,6 +83,14 @@ export interface DrawPop {
 	progress: number;
 }
 
+/** A painted wall. `alpha` fades it out at the end of its life. */
+export interface DrawPaint {
+	a: Point;
+	b: Point;
+	color: string;
+	alpha: number;
+}
+
 export interface DrawOptions<P> {
 	ctx: CanvasRenderingContext2D;
 	camera: Camera;
@@ -87,6 +104,14 @@ export interface DrawOptions<P> {
 	flashing?: (id: P) => boolean;
 	bubbles?: DrawBubble[];
 	pops?: DrawPop[];
+	/** Painted walls (Paint powerup). */
+	paint?: DrawPaint[];
+	/** Thickness of painted walls, in world units (their radius). */
+	paintRadius?: number;
+	/** Where you're allowed to paint right now: highlighted while you're painting. */
+	paintArea?: Point[];
+	/** Your stroke in progress, drawn before the server confirms it. */
+	paintPreview?: { points: Point[]; color: string };
 }
 
 /** Clear the canvas and draw the arena, paddles, bumpers and ball. */
@@ -103,6 +128,20 @@ export function drawArena<P>(opts: DrawOptions<P>) {
 	ctx.closePath();
 	ctx.fillStyle = FLOOR_COLOR;
 	ctx.fill();
+
+	// Where you can paint (while you're painting)
+	if (opts.paintArea && opts.paintArea.length >= 3) {
+		ctx.beginPath();
+		opts.paintArea.map((v) => camera.toScreen(v)).forEach((v, i) => (i ? ctx.lineTo(v.x, v.y) : ctx.moveTo(v.x, v.y)));
+		ctx.closePath();
+		ctx.fillStyle = 'rgba(195, 73, 252, 0.08)';
+		ctx.fill();
+		ctx.setLineDash([6 * k, 6 * k]);
+		ctx.lineWidth = 1.5 * k;
+		ctx.strokeStyle = 'rgba(195, 73, 252, 0.6)';
+		ctx.stroke();
+		ctx.setLineDash([]);
+	}
 
 	// Sides: mid-morph, each side cross-fades from how it looked to how it will look.
 	view.sides.forEach((side, i) => {
@@ -130,6 +169,27 @@ export function drawArena<P>(opts: DrawOptions<P>) {
 		ctx.strokeStyle = WALL_COLOR;
 		ctx.stroke();
 	});
+
+	// Painted walls, then your stroke in progress
+	const paintWidth = Math.max(2, (opts.paintRadius ?? 0.012) * 2 * px);
+	ctx.lineCap = 'round';
+	ctx.lineWidth = paintWidth;
+	for (const seg of opts.paint ?? []) {
+		ctx.globalAlpha = seg.alpha;
+		ctx.strokeStyle = seg.color;
+		line(ctx, camera, seg.a, seg.b);
+	}
+	ctx.globalAlpha = 1;
+	const preview = opts.paintPreview;
+	if (preview && preview.points.length > 1) {
+		ctx.globalAlpha = 0.5;
+		ctx.strokeStyle = preview.color;
+		ctx.lineJoin = 'round';
+		ctx.beginPath();
+		preview.points.map((p) => camera.toScreen(p)).forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)));
+		ctx.stroke();
+		ctx.globalAlpha = 1;
+	}
 
 	// Powerup bubbles: translucent, with the powerup's symbol (kept upright whatever the rotation)
 	for (const bubble of opts.bubbles ?? []) {

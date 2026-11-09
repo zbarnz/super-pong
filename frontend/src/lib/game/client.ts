@@ -46,6 +46,8 @@ export interface ArenaRoomState {
 	tuning: string;
 	bubbles: ArrayLike<RoomBubble> & Iterable<RoomBubble>;
 	bubbleRadius: number;
+	paint: ArrayLike<RoomPaint> & Iterable<RoomPaint>;
+	clock: number;
 	spinAngle: number;
 	effects: ArrayLike<RoomEffect> & Iterable<RoomEffect>;
 }
@@ -62,6 +64,19 @@ export interface RoomEffect {
 	kind: PowerupKind;
 	owner: string;
 	remaining: number;
+	/** Paint: fraction of ink left. */
+	ink: number;
+}
+
+export interface RoomPaint {
+	id: number;
+	owner: string;
+	ax: number;
+	ay: number;
+	bx: number;
+	by: number;
+	/** Match clock time when it disappears. */
+	expires: number;
 }
 
 /** Events the server broadcasts as they happen (see ArenaRoom.handleEvents). */

@@ -9,7 +9,10 @@
 		DEFAULT_TUNING,
 		goalEnds,
 		goalIndex,
+		inPowerupArea,
+		PAINT,
 		paddleTravel,
+		powerupAreaPolygon,
 		POWERUP_KINDS,
 		POWERUPS,
 		roamContext,
@@ -48,6 +51,8 @@
 		poses: Map<string, PaddlePose>;
 		bubbles: { id: number; kind: PowerupKind; x: number; y: number }[];
 		spinAngle: number;
+		paint: { id: number; owner: string; a: Point; b: Point; expires: number }[];
+		clock: number;
 	}
 
 	interface LobbyPlayer {
@@ -96,6 +101,15 @@
 	let sentInput = { lane: 0 as LaneInput, depth: 0 as LaneInput, turn: 0 as LaneInput };
 	/** You have Free Roam right now (←/→ move your paddle around, Q/E turn it). */
 	let roaming = false;
+	/** Paint: you're painting right now, how much ink is left (0..1) and seconds left to paint. */
+	let painting = false;
+	let ink = 0;
+	let paintSeconds = 0;
+	/** Your stroke in progress (arena coordinates), shown until the server's paint catches up. */
+	let stroke: Point[] = [];
+	let penDown = false;
+	let lastPaintSent: Point | undefined;
+	let latestView: ArenaView<string> | undefined;
 	/** Powerups the host has switched on for the next match. */
 	let enabledPowerups: PowerupKind[] = [...POWERUP_KINDS];
 	/**
@@ -138,7 +152,15 @@
 				ball: { x: s.ballX, y: s.ballY },
 				poses,
 				bubbles: [...(s.bubbles ?? [])].map((b) => ({ id: b.id, kind: b.kind, x: b.x, y: b.y })),
-				spinAngle: s.spinAngle ?? 0
+				spinAngle: s.spinAngle ?? 0,
+				paint: [...(s.paint ?? [])].map((p) => ({
+					id: p.id,
+					owner: p.owner,
+					a: { x: p.ax, y: p.ay },
+					b: { x: p.bx, y: p.by },
+					expires: p.expires
+				})),
+				clock: s.clock ?? 0
 			});
 			if (snapshots.length > 30) snapshots = snapshots.slice(-30);
 		}
@@ -181,6 +203,15 @@
 
 		const kinds = [...(s.powerupKinds ?? [])] as PowerupKind[];
 		if (kinds.join() !== enabledPowerups.join()) enabledPowerups = kinds;
+		const myPaint = [...(s.effects ?? [])].find((e) => e.kind === 'paint' && e.owner === me);
+		if (!!myPaint !== painting) {
+			painting = !!myPaint;
+			if (!painting) endStroke();
+		}
+		if (myPaint) {
+			if (Math.abs(myPaint.ink - ink) > 0.005) ink = myPaint.ink;
+			if (Math.ceil(myPaint.remaining) !== paintSeconds) paintSeconds = Math.ceil(myPaint.remaining);
+		}
 		const nowRoaming = [...(s.effects ?? [])].some((e) => e.kind === 'freeRoam' && e.owner === me);
 		if (nowRoaming !== roaming) roaming = nowRoaming;
 		const held = (s.players.get(me)?.powerup ?? '') as PowerupKind | '';
@@ -273,7 +304,18 @@
 					return bb ? { ...ba, x: lerp(ba.x, bb.x, k), y: lerp(ba.y, bb.y, k) } : ba;
 				}),
 				// 0 means the spin just ended; don't blend from a big angle down to 0.
-				spinAngle: b.spinAngle === 0 || a.spinAngle === 0 ? b.spinAngle : lerp(a.spinAngle, b.spinAngle, k)
+				spinAngle: b.spinAngle === 0 || a.spinAngle === 0 ? b.spinAngle : lerp(a.spinAngle, b.spinAngle, k),
+				// Newest paint (so your strokes show up as soon as possible), sliding with the arena if it spins.
+				paint: b.paint.map((pb) => {
+					const pa = a.paint.find((x) => x.id === pb.id);
+					if (!pa) return pb;
+					return {
+						...pb,
+						a: { x: lerp(pa.a.x, pb.a.x, k), y: lerp(pa.a.y, pb.a.y, k) },
+						b: { x: lerp(pa.b.x, pb.b.x, k), y: lerp(pa.b.y, pb.b.y, k) }
+					};
+				}),
+				clock: lerp(a.clock, b.clock, k)
 			};
 		}
 		return snapshots[snapshots.length - 1];
@@ -383,6 +425,7 @@
 			}
 			view = viewOf(snap, predicted);
 		}
+		latestView = view;
 
 		const ctx = prepareCanvas(canvas, size);
 		if (!ctx) return;
@@ -420,7 +463,16 @@
 			},
 			flashing: (id) => !!flash && flash.id === id && now < flash.until,
 			bubbles,
-			pops: visiblePops
+			pops: visiblePops,
+			paint: snap.paint.map((seg) => ({
+				a: seg.a,
+				b: seg.b,
+				color: playerColor(state.players.get(seg.owner)?.color ?? 0),
+				alpha: Math.max(0, Math.min(1, (seg.expires - snap.clock) / PAINT.fade))
+			})),
+			paintRadius: PAINT.penRadius,
+			paintArea: painting ? powerupAreaPolygon(view.sides, view.to, tuning, DEFAULT_POWERUP_CONFIG, PAINT.penRadius) : undefined,
+			paintPreview: painting && stroke.length > 1 ? { points: stroke, color: playerColor(state.players.get(me)?.color ?? 0) } : undefined
 		});
 	}
 
@@ -444,6 +496,47 @@
 	}
 
 	const start = () => room?.send('start');
+
+	// ─── Painting ─────────────────────────────────────────────────────────────
+
+	/** Pointer position on the canvas → arena coordinates. */
+	function pointerToWorld(e: PointerEvent): Point {
+		const rect = canvas.getBoundingClientRect();
+		return camera.toWorld({ x: ((e.clientX - rect.left) / rect.width) * size, y: ((e.clientY - rect.top) / rect.height) * size });
+	}
+
+	function onPointerDown(e: PointerEvent) {
+		if (!painting) return;
+		e.preventDefault();
+		canvas.setPointerCapture?.(e.pointerId);
+		penDown = true;
+		stroke = [];
+		lastPaintSent = undefined;
+		onPointerMove(e);
+	}
+
+	function onPointerMove(e: PointerEvent) {
+		if (!painting || !penDown || !room) return;
+		const p = pointerToWorld(e);
+		if (lastPaintSent && Math.hypot(p.x - lastPaintSent.x, p.y - lastPaintSent.y) < 0.015) return;
+		lastPaintSent = p;
+		room.send('paint', p);
+		// Preview only where paint can actually go; leaving the area lifts the pen, like on the server.
+		const v = latestView;
+		const allowed = !v || inPowerupArea(v.sides, v.to, tuning, DEFAULT_POWERUP_CONFIG, p, PAINT.penRadius);
+		stroke = allowed && ink > 0 ? [...stroke, p] : [];
+	}
+
+	function endStroke() {
+		if (penDown) room?.send('paint', null);
+		penDown = false;
+		lastPaintSent = undefined;
+		// Leave the preview up briefly so it hands over smoothly to the server's paint.
+		const done = stroke;
+		setTimeout(() => {
+			if (stroke === done) stroke = [];
+		}, 250);
+	}
 	function togglePowerup(kind: PowerupKind) {
 		const next = enabledPowerups.includes(kind) ? enabledPowerups.filter((k) => k !== kind) : [...enabledPowerups, kind];
 		room?.send('setPowerups', next);
@@ -560,7 +653,16 @@
 	{:else}
 		{#if phase === 'playing'}<SpeedClock {rallyTime} {tuning} />{/if}
 		<div class="arena" bind:this={container}>
-			<canvas bind:this={canvas} style="width: {size}px; height: {size}px" />
+			<canvas
+				bind:this={canvas}
+				class:painting
+				style="width: {size}px; height: {size}px"
+				on:pointerdown={onPointerDown}
+				on:pointermove={onPointerMove}
+				on:pointerup={endStroke}
+				on:pointercancel={endStroke}
+				on:lostpointercapture={endStroke}
+			/>
 			{#if countdown || phase === 'finished' || toast}
 				<div class="overlay">
 					{#if phase === 'finished'}
@@ -579,6 +681,13 @@
 		</div>
 		{#if phase === 'playing'}
 			<div class="powerbar">
+				{#if painting}
+					<div class="paintbar" title="Drag on the arena to paint walls">
+						<span>✎ Paint: drag on the arena</span>
+						<span class="ink"><span class="fill" style="width: {Math.round(ink * 100)}%" /></span>
+						<span class="secs">{paintSeconds}s</span>
+					</div>
+				{/if}
 				<div class="held" class:ready={myPowerup}>
 					{#if myPowerup}
 						<span class="glyph">{POWERUPS[myPowerup].glyph}</span>
@@ -774,6 +883,38 @@
 		justify-content: center;
 		gap: 8px;
 		margin-top: 10px;
+	}
+
+	canvas.painting {
+		cursor: crosshair;
+		touch-action: none;
+	}
+
+	.paintbar {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		padding: 6px 12px;
+		border-radius: 4px;
+		background: #1b1e24;
+		border: 1px solid var(--tertiary-color);
+		box-shadow: 0 0 10px rgba(195, 73, 252, 0.5);
+	}
+
+	.ink {
+		position: relative;
+		width: 140px;
+		height: 10px;
+		border-radius: 5px;
+		background: #3a3f4b;
+		overflow: hidden;
+	}
+
+	.ink .fill {
+		position: absolute;
+		inset: 0 auto 0 0;
+		background: var(--tertiary-color);
+		transition: width 0.1s linear;
 	}
 
 	.held,

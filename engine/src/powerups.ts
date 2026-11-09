@@ -14,10 +14,12 @@
  */
 import { cornerKey, hasBumper } from './arena';
 import type { MatchEvent, MatchState, PlayerId } from './match';
+import { PAINT, stepPaint, type PaintProgress, type PaintSegment } from './paint';
 import { worldSides } from './physics';
 import { nextRandom } from './rng';
+import { inPowerupArea } from './zone';
 
-export type PowerupKind = 'shrinkOpponents' | 'removeBarriers' | 'spinArena' | 'freeRoam';
+export type PowerupKind = 'shrinkOpponents' | 'removeBarriers' | 'spinArena' | 'freeRoam' | 'paint';
 
 export interface PowerupInfo {
 	name: string;
@@ -31,7 +33,8 @@ export const POWERUPS: Readonly<Record<PowerupKind, PowerupInfo>> = Object.freez
 	shrinkOpponents: { name: 'Shrink Opponents', glyph: '−', duration: 10 },
 	removeBarriers: { name: 'Remove Barriers', glyph: '○', duration: 10 },
 	spinArena: { name: 'Spin Arena', glyph: '↻', duration: 8 },
-	freeRoam: { name: 'Free Roam', glyph: '✥', duration: 10 }
+	freeRoam: { name: 'Free Roam', glyph: '✥', duration: 10 },
+	paint: { name: 'Paint', glyph: '✎', duration: 8 }
 });
 
 export const POWERUP_KINDS = Object.keys(POWERUPS) as PowerupKind[];
@@ -97,6 +100,8 @@ export interface ActiveEffect {
 	duration: number;
 	/** Spin Arena: 1 = clockwise on screen (canvas y points down), -1 = counter-clockwise. */
 	dir?: 1 | -1;
+	/** Paint: ink left and where the pen is (see paint.ts). */
+	paint?: PaintProgress;
 }
 
 /** The arena's rotation from Spin Arena. */
@@ -114,6 +119,8 @@ export interface PowerupState {
 	bubbles: Bubble[];
 	effects: ActiveEffect[];
 	spin: SpinState;
+	/** Painted walls on the field (see paint.ts). */
+	paint: PaintSegment[];
 	/** Seconds until the next bubble spawns. */
 	spawnIn: number;
 	/** Next id for bubbles and effects. */
@@ -121,7 +128,14 @@ export interface PowerupState {
 }
 
 export function createPowerupState(state: Pick<MatchState, 'rng'>, config: PowerupConfig): PowerupState {
-	return { bubbles: [], effects: [], spin: { velocity: 0, angle: 0 }, spawnIn: between(state, config.spawnEvery), nextId: 1 };
+	return {
+		bubbles: [],
+		effects: [],
+		spin: { velocity: 0, angle: 0 },
+		paint: [],
+		spawnIn: between(state, config.spawnEvery),
+		nextId: 1
+	};
 }
 
 function between(state: Pick<MatchState, 'rng'>, [min, max]: [number, number]): number {
@@ -138,16 +152,7 @@ function between(state: Pick<MatchState, 'rng'>, [min, max]: [number, number]): 
 export function canSpawnAt(state: MatchState, p: { x: number; y: number }): boolean {
 	const cfg = state.powerupConfig;
 	const r = cfg.bubbleRadius;
-	const goalMargin = state.tuning.paddleInset + state.tuning.paddleRadius + cfg.paddleClearance + r;
-	const wallMargin = r + state.tuning.ballRadius;
-	const sides = worldSides(state.shape);
-	for (let i = 0; i < sides.length; i++) {
-		const kind = state.arena.sides[i];
-		if (kind.type === 'none') continue;
-		const s = sides[i];
-		const d = (p.x - s.a.x) * s.normal.x + (p.y - s.a.y) * s.normal.y;
-		if (d < (kind.type === 'goal' ? goalMargin : wallMargin)) return false;
-	}
+	if (!inPowerupArea(worldSides(state.shape), state.arena.sides, state.tuning, cfg, p, r)) return false;
 	if (Math.hypot(p.x - state.ball.x, p.y - state.ball.y) < r + 0.15) return false;
 	return state.powerups.bubbles.every((b) => Math.hypot(p.x - b.x, p.y - b.y) > 2 * r + 0.05);
 }
@@ -218,6 +223,9 @@ export function stepPowerups(state: MatchState, dt: number, from?: { x: number; 
 		}
 	}
 
+	// Paint: expire old strokes, bots draw
+	events.push(...stepPaint(state, dt));
+
 	// Bots use theirs after a moment
 	for (const p of state.players.values()) {
 		if (!p.held) continue;
@@ -234,6 +242,7 @@ export function usePowerup(state: MatchState, id: PlayerId): MatchEvent[] {
 	const kind = player.held.kind;
 	player.held = undefined;
 	const effect: ActiveEffect = { id: state.powerups.nextId++, kind, owner: id, elapsed: 0, duration: POWERUPS[kind].duration };
+	if (kind === 'paint') effect.paint = { ink: PAINT.ink };
 
 	let reversed = false;
 	if (kind === 'spinArena') {
@@ -276,6 +285,13 @@ export function stepSpin(state: MatchState, dt: number): number {
 			p.x = x;
 		};
 		for (const b of state.powerups.bubbles) turn(b);
+		for (const seg of state.powerups.paint) {
+			seg.a = { ...seg.a };
+			seg.b = { ...seg.b };
+			turn(seg.a);
+			turn(seg.b);
+		}
+		for (const e of state.powerups.effects) if (e.paint?.pen) turn((e.paint.pen = { ...e.paint.pen }));
 		for (const o of state.obstacles) {
 			if (o.shape === 'halfplane') {
 				o.point = { ...o.point };

@@ -22,7 +22,9 @@ player standing wins.
 paddle). Send the ball through one and it goes to whoever touched the ball last; press **Space** to use it.
 Each player holds one at a time. Current powerups: Shrink Opponents, Remove Barriers, Spin Arena (use it again
 mid-spin to reverse it) and Free Roam (go anywhere except right in front of an enemy goal: ←/→ or A/D to roam,
-Q/E to turn your paddle and aim). The lobby host picks which powerups can spawn. Powerups live in `engine/src/powerups.ts`; adding one is an entry in
+Q/E to turn your paddle and aim) and Paint (drag on the arena to draw walls the ball bounces off, until your
+ink bar runs out; you can only paint in the open middle where bubbles spawn). The lobby host picks which powerups
+can spawn. Powerups live in `engine/src/powerups.ts`; adding one is an entry in
 `POWERUPS` plus its effect in `applyEffects`. Ideas still to build are in `powerup_ideas.md`.
 
 ## Running locally
