@@ -45,6 +45,7 @@ export interface ArenaRoomState {
 	cornerScale: Map<string, number>;
 	tuning: string;
 	bubbles: ArrayLike<RoomBubble> & Iterable<RoomBubble>;
+	extraBalls: ArrayLike<{ id: number; x: number; y: number }> & Iterable<{ id: number; x: number; y: number }>;
 	bubbleRadius: number;
 	paint: ArrayLike<RoomPaint> & Iterable<RoomPaint>;
 	clock: number;

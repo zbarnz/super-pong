@@ -35,7 +35,7 @@ import {
 	type SideKind
 } from './arena';
 import { easeInOutCubic, shapeAt, vertices, type Shape, type Side } from './geometry';
-import { alongPosition, defaultPose, goalEnds, paddleFor, paddleTravel, type GoalEnds, type Paddle, type PaddlePose } from './paddle';
+import { alongPosition, defaultPose, depthOf, goalEnds, paddleFor, paddleTravel, type GoalEnds, type Paddle, type PaddlePose } from './paddle';
 import { glide, homePose, roamContext, roamStep, type RoamDelta } from './roam';
 import { serve, stepBall, worldSides, type Ball, type Collider } from './physics';
 import {
@@ -121,7 +121,10 @@ export interface MatchState {
 	cornerScale: Map<string, number>;
 	/** Extra colliders added by powerups or game modes. Tag them `{ type: 'obstacle', id }`. */
 	obstacles: Collider[];
+	/** The ball (the main one, if Extra Ball has added more). */
 	ball: Ball;
+	/** Extra balls in play (Extra Ball powerup). Cleared when the rally ends. */
+	extraBalls: ExtraBall[];
 	/** False while waiting to serve or while the arena changes shape. */
 	ballLive: boolean;
 	/** Seconds until the next serve, while the ball isn't live. */
@@ -141,6 +144,24 @@ export interface MatchState {
 	powerupConfig: PowerupConfig;
 	/** Bubbles on the field and effects in play. */
 	powerups: PowerupState;
+}
+
+/** An extra ball from the Extra Ball powerup. It remembers who touched it last, separately. */
+export interface ExtraBall extends Ball {
+	id: number;
+	lastTouch?: PlayerId;
+}
+
+/** A ball's movement this tick, for things that care where balls went (collecting bubbles). */
+export interface BallPath {
+	from: { x: number; y: number };
+	to: { x: number; y: number };
+	toucher?: PlayerId;
+}
+
+/** Every ball in play: the main one first, then any extras. */
+export function allBalls(state: MatchState): Ball[] {
+	return [state.ball, ...state.extraBalls];
 }
 
 export type MatchEvent =
@@ -180,6 +201,7 @@ export function createMatch({ players, seed = 1, config, tuning, powerups }: Cre
 		cornerScale: new Map(),
 		obstacles: [],
 		ball: { x: 0, y: 0, vx: 0, vy: 0 },
+		extraBalls: [],
 		ballLive: false,
 		serveIn: 0,
 		rallyTime: 0,
@@ -274,6 +296,7 @@ function startMorph(state: MatchState, change: ArenaChange<PlayerId>, kind: Morp
 /** Ball back to the middle, speed clock reset; the next serve waits for `serveIn`. */
 function endRally(state: MatchState) {
 	Object.assign(state.ball, { x: 0, y: 0, vx: 0, vy: 0 });
+	state.extraBalls = [];
 	state.ballLive = false;
 	state.serveIn = state.config.serveDelay;
 	state.rallyTime = 0;
@@ -312,40 +335,75 @@ export function tick(state: MatchState, dt: number): MatchEvent[] {
 
 	// The speed-up clock only runs while the ball is in play.
 	state.rallyTime += dt;
-	const from = { x: state.ball.x, y: state.ball.y };
-	const result = stepBall(state.ball, dt, {
-		colliders: buildColliders(state, sides, before),
-		speed: ballSpeedAt(state.rallyTime, state.tuning),
-		tuning: state.tuning,
-		random: randomFn(state),
-		spin
-	});
+	const colliders = buildColliders(state, sides, before);
+	const speed = ballSpeedAt(state.rallyTime, state.tuning);
+	const random = randomFn(state);
 
-	for (const tag of result.hits) {
-		if (tag.type === 'paddle') {
-			const id = playerAt(kinds, tag.side)!;
-			state.lastTouch = id;
-			for (const p of state.players.values()) if (p.ai) p.aim = (nextRandom(state) * 2 - 1) * 0.8;
-			events.push({ type: 'paddleHit', player: id });
-		} else if (tag.type === 'bumper') {
-			events.push({ type: 'bumperHit' });
-		} else if (tag.type === 'wall') {
-			events.push({ type: 'wallHit' });
-		} else if (tag.type === 'obstacle') {
-			events.push({ type: 'obstacleHit', id: tag.id });
+	/** Move one ball, report what it hit, and return where it scored (if it did). */
+	const moveBall = (ball: Ball, setTouch: (id: PlayerId) => void) => {
+		const from = { x: ball.x, y: ball.y };
+		const result = stepBall(ball, dt, { colliders, speed, tuning: state.tuning, random, spin });
+		for (const tag of result.hits) {
+			if (tag.type === 'paddle') {
+				const id = playerAt(kinds, tag.side)!;
+				setTouch(id);
+				for (const p of state.players.values()) if (p.ai) p.aim = (nextRandom(state) * 2 - 1) * 0.8;
+				events.push({ type: 'paddleHit', player: id });
+			} else if (tag.type === 'bumper') {
+				events.push({ type: 'bumperHit' });
+			} else if (tag.type === 'wall') {
+				events.push({ type: 'wallHit' });
+			} else if (tag.type === 'obstacle') {
+				events.push({ type: 'obstacleHit', id: tag.id });
+			}
+		}
+		return { from, goal: result.goal?.type === 'goal' ? playerAt(kinds, result.goal.side) : undefined };
+	};
+
+	const main = moveBall(state.ball, (id) => (state.lastTouch = id));
+	const paths: BallPath[] = [{ from: main.from, to: { x: state.ball.x, y: state.ball.y }, toucher: state.lastTouch }];
+	const extraGoals: { ball: ExtraBall; against: PlayerId }[] = [];
+	for (const extra of state.extraBalls) {
+		const moved = moveBall(extra, (id) => (extra.lastTouch = id));
+		paths.push({ from: moved.from, to: { x: extra.x, y: extra.y }, toucher: extra.lastTouch });
+		if (moved.goal !== undefined) extraGoals.push({ ball: extra, against: moved.goal });
+	}
+
+	// Powerups see the balls' paths this tick before any goal resets them.
+	events.push(...stepPowerups(state, dt, paths));
+
+	const concede = (against: PlayerId, lastTouch: PlayerId | undefined) => {
+		const player = state.players.get(against);
+		if (player) player.conceded++;
+		events.push({ type: 'goal', against, lastTouch });
+	};
+
+	// Extra balls that scored leave play; the rally goes on with the rest.
+	for (const { ball, against } of extraGoals) {
+		if (!state.ballLive) break; // an earlier goal already ended the rally
+		state.extraBalls = state.extraBalls.filter((b) => b !== ball);
+		concede(against, ball.lastTouch);
+		if (livesLeft(state, against) <= 0) {
+			endRally(state);
+			events.push(...knockOut(state, against));
 		}
 	}
 
-	// Powerups see the ball's path this tick before any goal resets it to the middle.
-	events.push(...stepPowerups(state, dt, from));
-
-	if (result.goal?.type === 'goal') {
-		const against = playerAt(kinds, result.goal.side)!;
-		const player = state.players.get(against);
-		if (player) player.conceded++;
-		events.push({ type: 'goal', against, lastTouch: state.lastTouch });
-		endRally(state);
-		if (livesLeft(state, against) <= 0) events.push(...knockOut(state, against));
+	if (state.ballLive && main.goal !== undefined) {
+		concede(main.goal, state.lastTouch);
+		const next = state.extraBalls.shift();
+		if (next) {
+			// An extra ball takes over as the main one; the rally goes on.
+			const { id: _id, lastTouch, ...ball } = next;
+			Object.assign(state.ball, ball);
+			state.lastTouch = lastTouch;
+		} else {
+			endRally(state);
+		}
+		if (livesLeft(state, main.goal) <= 0) {
+			if (state.ballLive) endRally(state);
+			events.push(...knockOut(state, main.goal));
+		}
 	}
 	return events;
 }
@@ -386,7 +444,7 @@ function movePaddles(state: MatchState, sides: Side[], dt: number) {
 			const turn = t.roamTurnSpeed * dt;
 			let delta: RoamDelta;
 			if (player.ai) {
-				const target = aiRoamTarget({ ctx, pose, ball: state.ball, targets: aimTargets(state, i, sides) });
+				const target = aiRoamTarget({ ctx, pose, ball: threatTo(state, side), targets: aimTargets(state, i, sides) });
 				const toward = (from: number, to: number, max: number) => Math.max(-max, Math.min(max, to - from));
 				const aiStep = step * t.aiSkill;
 				delta = {
@@ -416,13 +474,33 @@ function movePaddles(state: MatchState, sides: Side[], dt: number) {
 		}
 
 		if (player.ai) {
-			pose.offset = aiOffset({ side, ends, pose, ball: state.ball, dt, aim: player.aim, tuning: t });
+			pose.offset = aiOffset({ side, ends, pose, ball: threatTo(state, side), dt, aim: player.aim, tuning: t });
 		} else {
 			const travel = paddleTravel(side, ends, pose, t);
 			const delta = travel > 0 ? (player.input * t.paddleSpeed * dt) / travel : 0;
 			pose.offset = Math.max(-1, Math.min(1, pose.offset + delta));
 		}
 	});
+}
+
+/**
+ * The ball a computer player should worry about: of the balls heading toward its goal, the one
+ * that gets there first. If none are, the main ball.
+ */
+function threatTo(state: MatchState, side: Side): Ball {
+	if (!state.extraBalls.length) return state.ball;
+	let best = state.ball;
+	let soonest = Infinity;
+	for (const b of allBalls(state)) {
+		const toward = -(b.vx * side.normal.x + b.vy * side.normal.y);
+		if (toward <= 0) continue;
+		const t = depthOf(side, b) / toward;
+		if (t < soonest) {
+			soonest = t;
+			best = b;
+		}
+	}
+	return best;
 }
 
 /** Free Roam limits for the player whose goal is side `i`. */

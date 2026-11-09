@@ -10,7 +10,7 @@
  * block in the ball's path, a smiley face in the middle, or a scribble. They draw it progressively, stroke
  * by stroke, so you can watch it appear.
  */
-import type { MatchEvent, MatchState, PlayerId } from './match';
+import { allBalls, type MatchEvent, type MatchState, type PlayerId } from './match';
 import { alongOf, depthOf } from './paddle';
 import type { CapsuleCollider } from './physics';
 import type { Point } from './geometry';
@@ -110,9 +110,9 @@ export function paint(state: MatchState, id: PlayerId, p: Point | null): MatchEv
 		to = { x: from.x + (to.x - from.x) * k, y: from.y + (to.y - from.y) * k };
 		length = progress.ink;
 	}
-	// Never paint across the ball (it would end up inside the wall).
+	// Never paint across a ball (it would end up inside the wall).
 	const clearance = state.tuning.ballRadius + PAINT.penRadius;
-	if (segmentDistance(state.ball, from, to) < clearance) {
+	if (allBalls(state).some((b) => segmentDistance(b, from, to) < clearance)) {
 		progress.pen = undefined;
 		return [];
 	}

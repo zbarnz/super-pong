@@ -67,8 +67,10 @@ export interface SimStats {
 	worstHitRate: number;
 	/** Largest difference between the ball's speed and the speed it should have. */
 	speedError: number;
-	/** Goals whose `lastTouch` wasn't the most recent paddle hit (should be 0). */
+	/** Goals whose `lastTouch` wasn't the most recent paddle hit (should be 0; single-ball rallies only). */
 	wrongLastTouch: number;
+	/** Most balls in play at once (Extra Ball). */
+	mostBalls: number;
 }
 
 /** Computer-vs-computer match through the real match loop. */
@@ -88,10 +90,15 @@ export function simulate(
 		nans: 0,
 		worstHitRate: 0,
 		speedError: 0,
-		wrongLastTouch: 0
+		wrongLastTouch: 0,
+		mostBalls: 1
 	};
 	let rallyHits = 0;
 	let lastHitter: number | string | undefined;
+	/** Extra balls were in play this rally: paddle hits no longer map to a single ball's last touch. */
+	let multiBall = false;
+	/** Most balls in play at once. */
+	let mostBalls = 1;
 
 	for (let frame = 0; frame < seconds / DT; frame++) {
 		for (const e of tick(state, DT)) {
@@ -101,19 +108,24 @@ export function simulate(
 				lastHitter = e.player;
 			} else if (e.type === 'bumperHit') stats.bumperHits++;
 			else if (e.type === 'wallHit') stats.wallHits++;
-			else if (e.type === 'serve') lastHitter = undefined;
-			else if (e.type === 'goal') {
+			else if (e.type === 'serve') {
+				lastHitter = undefined;
+				multiBall = false;
+			} else if (e.type === 'goal') {
 				stats.goals++;
 				rallyHits = 0;
-				if (e.lastTouch !== lastHitter) stats.wrongLastTouch++;
+				if (!multiBall && e.lastTouch !== lastHitter) stats.wrongLastTouch++;
 			}
 		}
+		if (state.extraBalls.length) multiBall = true;
+		mostBalls = Math.max(mostBalls, 1 + state.extraBalls.length);
 		const { ball } = state;
-		if (!Number.isFinite(ball.x + ball.y + ball.vx + ball.vy)) {
+		const balls = [ball, ...state.extraBalls];
+		if (balls.some((b) => !Number.isFinite(b.x + b.y + b.vx + b.vy))) {
 			stats.nans++;
 			break;
 		}
-		if (Math.hypot(ball.x, ball.y) > 1.3) {
+		if (balls.some((b) => Math.hypot(b.x, b.y) > 1.3)) {
 			stats.escapes++;
 			break;
 		}
@@ -122,5 +134,6 @@ export function simulate(
 			if (state.rallyTime > 10) stats.worstHitRate = Math.max(stats.worstHitRate, rallyHits / state.rallyTime);
 		}
 	}
+	stats.mostBalls = mostBalls;
 	return stats;
 }

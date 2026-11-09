@@ -13,34 +13,43 @@
  *      `stepSpin`, or by checking for it where it matters like `isRoaming`)
  */
 import { cornerKey, goalCount, hasBumper } from './arena';
-import type { MatchEvent, MatchState, PlayerId } from './match';
+import { allBalls, type BallPath, type MatchEvent, type MatchState, type PlayerId } from './match';
 import { PAINT, stepPaint, type PaintProgress, type PaintSegment } from './paint';
 import { worldSides } from './physics';
 import { nextRandom } from './rng';
 import { inPowerupArea } from './zone';
 
-export type PowerupKind = 'shrinkOpponents' | 'removeBarriers' | 'spinArena' | 'freeRoam' | 'paint';
+export type PowerupKind = 'shrinkOpponents' | 'removeBarriers' | 'spinArena' | 'freeRoam' | 'paint' | 'growPaddle' | 'extraBall';
 
 export interface PowerupInfo {
 	name: string;
 	/** One character to draw inside the bubble. */
 	glyph: string;
-	/** Seconds the effect lasts once used. */
+	/** Seconds the effect lasts once used (0 for one-off powerups). */
 	duration: number;
+	/** How often it spawns relative to the others (1 = normal, 0.5 = half as often). */
+	weight: number;
+	/** Rare powerups get a gold, sparkling bubble. */
+	rare?: boolean;
 }
 
 export const POWERUPS: Readonly<Record<PowerupKind, PowerupInfo>> = Object.freeze({
-	shrinkOpponents: { name: 'Shrink Opponents', glyph: '−', duration: 10 },
-	removeBarriers: { name: 'Remove Barriers', glyph: '○', duration: 10 },
-	spinArena: { name: 'Spin Arena', glyph: '↻', duration: 8 },
-	freeRoam: { name: 'Free Roam', glyph: '✥', duration: 10 },
-	paint: { name: 'Paint', glyph: '✎', duration: 8 }
+	shrinkOpponents: { name: 'Shrink Opponents', glyph: '−', duration: 10, weight: 1 },
+	removeBarriers: { name: 'Remove Barriers', glyph: '○', duration: 10, weight: 1 },
+	spinArena: { name: 'Spin Arena', glyph: '↻', duration: 8, weight: 1 },
+	freeRoam: { name: 'Free Roam', glyph: '✥', duration: 10, weight: 1 },
+	paint: { name: 'Paint', glyph: '✎', duration: 8, weight: 1 },
+	growPaddle: { name: 'Grow Paddle', glyph: '+', duration: 10, weight: 1 },
+	extraBall: { name: 'Extra Ball', glyph: '●', duration: 0, weight: 0.5, rare: true }
 });
 
 export const POWERUP_KINDS = Object.keys(POWERUPS) as PowerupKind[];
 
 /** How strongly effects change things at full strength. */
 const SHRUNK_LENGTH = 0.55;
+const GROWN_LENGTH = 1.6;
+/** Extra Ball: most balls in play at once (the original plus extras). */
+export const MAX_BALLS = 4;
 /** Seconds an effect takes to fade in and out. */
 const EFFECT_FADE = 0.3;
 /** Spin Arena: top speed (rad/s) and how fast it speeds up, slows down or reverses (rad/s²). */
@@ -167,8 +176,19 @@ export function canSpawnAt(state: MatchState, p: { x: number; y: number }): bool
 	const cfg = state.powerupConfig;
 	const r = cfg.bubbleRadius;
 	if (!inPowerupArea(worldSides(state.shape), state.arena.sides, state.tuning, cfg, p, r)) return false;
-	if (Math.hypot(p.x - state.ball.x, p.y - state.ball.y) < r + 0.15) return false;
+	if (allBalls(state).some((b) => Math.hypot(p.x - b.x, p.y - b.y) < r + 0.15)) return false;
 	return state.powerups.bubbles.every((b) => Math.hypot(p.x - b.x, p.y - b.y) > 2 * r + 0.05);
+}
+
+/** Pick a kind with probability proportional to its weight (`r` in [0, 1)). */
+export function pickWeighted(kinds: PowerupKind[], r: number): PowerupKind {
+	const total = kinds.reduce((sum, k) => sum + POWERUPS[k].weight, 0);
+	let x = r * total;
+	for (const k of kinds) {
+		x -= POWERUPS[k].weight;
+		if (x < 0) return k;
+	}
+	return kinds[kinds.length - 1];
 }
 
 /** Try to place a new bubble at a random allowed spot. Returns it, or undefined if no room. */
@@ -181,7 +201,7 @@ export function spawnBubble(state: MatchState): Bubble | undefined {
 		const dist = Math.sqrt(nextRandom(state));
 		const p = { x: Math.cos(angle) * dist, y: Math.sin(angle) * dist };
 		if (!canSpawnAt(state, p)) continue;
-		const kind = cfg.kinds[Math.floor(nextRandom(state) * cfg.kinds.length)];
+		const kind = pickWeighted(cfg.kinds, nextRandom(state));
 		const bubble: Bubble = { id: state.powerups.nextId++, kind, x: p.x, y: p.y, age: 0 };
 		state.powerups.bubbles.push(bubble);
 		return bubble;
@@ -193,10 +213,10 @@ export function spawnBubble(state: MatchState): Bubble | undefined {
 
 /**
  * Advance powerups by `dt`: tick effects, age and expire bubbles, spawn new ones, and let bots
- * use what they're holding. With `from` (the ball is in play), also collect any bubble the ball
- * passed through on its way from `from` to where it is now.
+ * use what they're holding. Also collects any bubble a ball passed through this tick (`paths`),
+ * for whoever touched that ball last.
  */
-export function stepPowerups(state: MatchState, dt: number, from?: { x: number; y: number }): MatchEvent[] {
+export function stepPowerups(state: MatchState, dt: number, paths: BallPath[] = []): MatchEvent[] {
 	const cfg = state.powerupConfig;
 	const pu = state.powerups;
 	const events: MatchEvent[] = [];
@@ -220,21 +240,20 @@ export function stepPowerups(state: MatchState, dt: number, from?: { x: number; 
 		}
 	}
 
-	// Collection: did the ball's path this tick pass through a bubble?
-	const toucher = state.lastTouch;
-	const collector = toucher === undefined ? undefined : state.players.get(toucher);
-	if (from && collector && !collector.held) {
+	// Collection: did a ball's path this tick pass through a bubble?
+	for (const path of paths) {
+		const collector = path.toucher === undefined ? undefined : state.players.get(path.toucher);
+		if (!collector || collector.held) continue;
 		const reach = cfg.bubbleRadius + state.tuning.ballRadius;
-		const hit = pu.bubbles.find((b) => distanceToSegment(b, from, state.ball) <= reach);
-		if (hit) {
-			pu.bubbles = pu.bubbles.filter((b) => b !== hit);
-			collector.held = {
-				kind: hit.kind,
-				heldFor: 0,
-				useAfter: collector.ai ? between(state, cfg.botUseDelay) : undefined
-			};
-			events.push({ type: 'powerupCollected', player: collector.id, kind: hit.kind, x: hit.x, y: hit.y });
-		}
+		const hit = pu.bubbles.find((b) => distanceToSegment(b, path.from, path.to) <= reach);
+		if (!hit) continue;
+		pu.bubbles = pu.bubbles.filter((b) => b !== hit);
+		collector.held = {
+			kind: hit.kind,
+			heldFor: 0,
+			useAfter: collector.ai ? between(state, cfg.botUseDelay) : undefined
+		};
+		events.push({ type: 'powerupCollected', player: collector.id, kind: hit.kind, x: hit.x, y: hit.y });
 	}
 
 	// Paint: expire old strokes, bots draw
@@ -254,6 +273,16 @@ export function usePowerup(state: MatchState, id: PlayerId): MatchEvent[] {
 	const player = state.players.get(id);
 	if (!player?.held || state.winner !== undefined) return [];
 	const kind = player.held.kind;
+
+	if (kind === 'extraBall') {
+		// Splits off the original ball and heads the opposite way. Needs a ball in play (it stays in
+		// your slot until there is one) and room for another ball.
+		if (!state.ballLive || state.extraBalls.length >= MAX_BALLS - 1) return [];
+		player.held = undefined;
+		const b = state.ball;
+		state.extraBalls.push({ id: state.powerups.nextId++, x: b.x, y: b.y, vx: -b.vx, vy: -b.vy, sincePaddle: Infinity, jam: 0, lastTouch: id });
+		return [{ type: 'powerupUsed', player: id, kind }];
+	}
 	player.held = undefined;
 	const effect: ActiveEffect = { id: state.powerups.nextId++, kind, owner: id, elapsed: 0, duration: POWERUPS[kind].duration };
 	if (kind === 'paint') effect.paint = { ink: PAINT.ink };
@@ -281,6 +310,11 @@ export function usePowerup(state: MatchState, id: PlayerId): MatchEvent[] {
 		effect.duration = spinTimeLeft(spin);
 	}
 
+	// Using the same powerup again while your own is still going refreshes it rather than doubling
+	// up (two different players' effects still stack).
+	if (kind !== 'spinArena') {
+		state.powerups.effects = state.powerups.effects.filter((e) => !(e.kind === kind && e.owner === id));
+	}
 	state.powerups.effects.push(effect);
 	applyEffects(state);
 	return [{ type: 'powerupUsed', player: id, kind, ...(reversed ? { reversed } : {}) }];
@@ -383,6 +417,9 @@ export function applyEffects(state: MatchState): void {
 			for (const p of state.players.values()) {
 				if (p.id !== e.owner) p.paddle.lengthScale *= 1 - (1 - SHRUNK_LENGTH) * k;
 			}
+		} else if (e.kind === 'growPaddle') {
+			const p = state.players.get(e.owner);
+			if (p) p.paddle.lengthScale *= 1 + (GROWN_LENGTH - 1) * k;
 		} else if (e.kind === 'removeBarriers') {
 			// Every bumper except the two beside the owner's own goal.
 			const kinds = state.arena.sides;

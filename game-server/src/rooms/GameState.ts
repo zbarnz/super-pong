@@ -26,6 +26,17 @@ export const Player = schema(
 );
 export type Player = SchemaType<typeof Player>;
 
+/** An extra ball in play (Extra Ball powerup). The main ball is `ballX`/`ballY` on the state. */
+export const ExtraBall = schema(
+	{
+		id: t.uint32(),
+		x: t.float32(),
+		y: t.float32()
+	},
+	'ExtraBall'
+);
+export type ExtraBall = SchemaType<typeof ExtraBall>;
+
 /** A powerup bubble waiting in the arena. */
 export const Bubble = schema(
 	{
@@ -97,6 +108,7 @@ export const GameState = schema(
 		ballX: t.float32(),
 		ballY: t.float32(),
 		ballLive: t.boolean(),
+		extraBalls: t.array(ExtraBall),
 		/** Seconds until the next serve, while the ball isn't live. */
 		serveIn: t.float32(),
 		rallyTime: t.float32(),

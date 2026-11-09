@@ -72,6 +72,8 @@ export interface DrawBubble {
 	radius: number;
 	glyph: string;
 	grow: number;
+	/** Rare powerups get a gold bubble that sparkles. */
+	rare?: boolean;
 }
 
 /** An expanding ring where a bubble was just collected. `progress` runs 0..1. */
@@ -104,6 +106,10 @@ export interface DrawOptions<P> {
 	flashing?: (id: P) => boolean;
 	bubbles?: DrawBubble[];
 	pops?: DrawPop[];
+	/** Extra balls in play (Extra Ball powerup). */
+	extraBalls?: Point[];
+	/** Milliseconds, for animations like sparkles. */
+	time?: number;
 	/** Painted walls (Paint powerup). */
 	paint?: DrawPaint[];
 	/** Thickness of painted walls, in world units (their radius). */
@@ -198,11 +204,12 @@ export function drawArena<P>(opts: DrawOptions<P>) {
 		if (r <= 0.5) continue;
 		ctx.beginPath();
 		ctx.arc(c.x, c.y, r, 0, Math.PI * 2);
-		ctx.fillStyle = 'rgba(195, 73, 252, 0.25)';
+		ctx.fillStyle = bubble.rare ? 'rgba(255, 196, 0, 0.3)' : 'rgba(195, 73, 252, 0.25)';
 		ctx.fill();
-		ctx.lineWidth = 2 * k;
-		ctx.strokeStyle = 'rgba(195, 73, 252, 0.9)';
+		ctx.lineWidth = (bubble.rare ? 2.5 : 2) * k;
+		ctx.strokeStyle = bubble.rare ? 'rgba(255, 210, 60, 1)' : 'rgba(195, 73, 252, 0.9)';
 		ctx.stroke();
+		if (bubble.rare) drawSparkles(ctx, c, r, opts.time ?? 0);
 		ctx.fillStyle = '#ffffff';
 		ctx.font = `bold ${Math.round(r * 1.1)}px Arial, sans-serif`;
 		ctx.textAlign = 'center';
@@ -218,6 +225,15 @@ export function drawArena<P>(opts: DrawOptions<P>) {
 		ctx.strokeStyle = pop.color;
 		ctx.stroke();
 		ctx.globalAlpha = 1;
+	}
+
+	// Extra balls
+	ctx.fillStyle = '#ffffff';
+	for (const extra of opts.extraBalls ?? []) {
+		const e = camera.toScreen(extra);
+		ctx.beginPath();
+		ctx.arc(e.x, e.y, view.tuning.ballRadius * px, 0, Math.PI * 2);
+		ctx.fill();
 	}
 
 	// Ball
@@ -274,6 +290,28 @@ function drawSide<P>(
 	ctx.textAlign = 'center';
 	ctx.textBaseline = 'middle';
 	ctx.fillText(opts.label(id), at.x, at.y);
+}
+
+/** A few twinkling four-point stars circling a rare bubble. */
+function drawSparkles(ctx: CanvasRenderingContext2D, c: Point, r: number, time: number) {
+	const t = time / 1000;
+	for (let i = 0; i < 4; i++) {
+		const angle = t * 0.8 + (i * Math.PI) / 2;
+		const twinkle = (Math.sin(t * 5 + i * 1.7) + 1) / 2;
+		if (twinkle < 0.15) continue;
+		const at = { x: c.x + Math.cos(angle) * r * 1.25, y: c.y + Math.sin(angle) * r * 1.25 };
+		const size = r * 0.35 * (0.5 + twinkle * 0.5);
+		ctx.globalAlpha = twinkle;
+		ctx.fillStyle = '#fff4b0';
+		ctx.beginPath();
+		ctx.moveTo(at.x, at.y - size);
+		ctx.quadraticCurveTo(at.x, at.y, at.x + size, at.y);
+		ctx.quadraticCurveTo(at.x, at.y, at.x, at.y + size);
+		ctx.quadraticCurveTo(at.x, at.y, at.x - size, at.y);
+		ctx.quadraticCurveTo(at.x, at.y, at.x, at.y - size);
+		ctx.fill();
+	}
+	ctx.globalAlpha = 1;
 }
 
 /** Overshoots slightly before settling: a little "pop" when a bubble appears. */

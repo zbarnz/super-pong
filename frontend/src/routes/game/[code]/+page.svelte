@@ -53,6 +53,7 @@
 		spinAngle: number;
 		paint: { id: number; owner: string; a: Point; b: Point; expires: number }[];
 		clock: number;
+		extraBalls: { id: number; x: number; y: number }[];
 	}
 
 	interface LobbyPlayer {
@@ -160,7 +161,8 @@
 					b: { x: p.bx, y: p.by },
 					expires: p.expires
 				})),
-				clock: s.clock ?? 0
+				clock: s.clock ?? 0,
+				extraBalls: [...(s.extraBalls ?? [])].map((b) => ({ id: b.id, x: b.x, y: b.y }))
 			});
 			if (snapshots.length > 30) snapshots = snapshots.slice(-30);
 		}
@@ -317,7 +319,13 @@
 						b: { x: lerp(pa.b.x, pb.b.x, k), y: lerp(pa.b.y, pb.b.y, k) }
 					};
 				}),
-				clock: lerp(a.clock, b.clock, k)
+				clock: lerp(a.clock, b.clock, k),
+				// Extra balls slide between updates like the main one (and pop in where they split off).
+				extraBalls: b.extraBalls.map((eb) => {
+					const ea = a.extraBalls.find((x) => x.id === eb.id);
+					if (!ea || Math.hypot(eb.x - ea.x, eb.y - ea.y) > TELEPORT_DISTANCE) return eb;
+					return { ...eb, x: lerp(ea.x, eb.x, k), y: lerp(ea.y, eb.y, k) };
+				})
 			};
 		}
 		return snapshots[snapshots.length - 1];
@@ -443,6 +451,7 @@
 				y: b.y,
 				radius: state.bubbleRadius || DEFAULT_POWERUP_CONFIG.bubbleRadius,
 				glyph: POWERUPS[b.kind]?.glyph ?? '?',
+				rare: POWERUPS[b.kind]?.rare ?? false,
 				grow: (now - bubbleSeen.get(b.id)!) / BUBBLE_GROW_MS
 			};
 		});
@@ -466,6 +475,8 @@
 			flashing: (id) => !!flash && flash.id === id && now < flash.until,
 			bubbles,
 			pops: visiblePops,
+			extraBalls: snap.extraBalls,
+			time: now,
 			paint: snap.paint.map((seg) => ({
 				a: seg.a,
 				b: seg.b,

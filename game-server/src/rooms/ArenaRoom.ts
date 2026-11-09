@@ -19,7 +19,7 @@ import {
 	type PowerupKind,
 	type SideKind
 } from '@superpong/engine';
-import { Bubble, Effect, GameState, PaintSeg, Player } from './GameState.ts';
+import { Bubble, Effect, ExtraBall, GameState, PaintSeg, Player } from './GameState.ts';
 
 const MAX_PLAYERS = 12;
 /** Goals a player can let in before being knocked out. The engine supports any number. */
@@ -254,6 +254,11 @@ export class ArenaRoom extends Room<{ state: GameState }> {
 		s.ballX = match.ball.x;
 		s.ballY = match.ball.y;
 		s.ballLive = match.ballLive;
+		syncList(s.extraBalls, match.extraBalls, () => new ExtraBall(), (out, b) => {
+			out.id = b.id;
+			out.x = b.x;
+			out.y = b.y;
+		});
 		s.serveIn = match.ballLive ? 0 : Math.max(0, match.serveIn);
 		s.rallyTime = match.rallyTime;
 		s.spinAngle = match.powerups.spin.angle;
