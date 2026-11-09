@@ -81,7 +81,7 @@ export interface PowerupConfig {
 export const DEFAULT_POWERUP_CONFIG: Readonly<PowerupConfig> = Object.freeze({
 	enabled: true,
 	kinds: POWERUP_KINDS,
-	spawnEvery: [4, 7] as [number, number],
+	spawnEvery: [2.5, 6] as [number, number],
 	bubbleLifetime: 25,
 	bubbleRadius: 0.06,
 	paddleClearance: 0.12,
