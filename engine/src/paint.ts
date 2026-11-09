@@ -277,17 +277,24 @@ function planBlock(state: MatchState, ink: number): Point[][] | undefined {
 /** Smiley: two eyes and a big smile in the middle of the arena, nudged off-center at random. */
 function planSmiley(state: MatchState, ink: number): Point[][] | undefined {
 	const offset = { x: (nextRandom(state) - 0.5) * 0.3, y: (nextRandom(state) - 0.5) * 0.3 };
+	const turn = nextRandom(state) * Math.PI * 2; // a different tilt every time
+	const cos = Math.cos(turn);
+	const sin = Math.sin(turn);
 	for (let scale = 1; scale >= 0.4; scale -= 0.1) {
 		for (const nudge of [1, 0.5, 0]) {
 			const c = { x: offset.x * nudge, y: offset.y * nudge };
 			const r = 0.3 * scale;
-			// Eyes above the middle, smile below (on screen, y points down).
+			// Drawn upright (eyes above, smile below; y points down), then turned about its middle.
+			const rotate = (p: Point) => ({
+				x: c.x + (p.x - c.x) * cos - (p.y - c.y) * sin,
+				y: c.y + (p.x - c.x) * sin + (p.y - c.y) * cos
+			});
 			const eye = (dx: number) => [
 				{ x: c.x + dx * r, y: c.y - 0.55 * r },
 				{ x: c.x + dx * r, y: c.y - 0.2 * r }
 			];
 			const smile = arc(c, 0.6 * r, Math.PI * 0.15, Math.PI * 0.85, 14);
-			const strokes = [eye(-0.35), eye(0.35), smile];
+			const strokes = [eye(-0.35), eye(0.35), smile].map((st) => st.map(rotate));
 			const total = strokes.reduce((sum, st) => sum + polylineLength(st), 0);
 			if (total <= ink && strokes.every((st) => st.every((p) => canPaintAt(state, p)))) return strokes;
 		}

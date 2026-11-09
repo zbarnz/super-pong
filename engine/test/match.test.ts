@@ -50,6 +50,39 @@ describe('serving', () => {
 	});
 });
 
+describe('serve direction', () => {
+	/** The direction of the first serve for a given seed. */
+	function firstServe(players: number, seed: number) {
+		const state = createMatch({ players: Array.from({ length: players }, (_, id) => ({ id })), seed });
+		run(state, state.config.serveDelay + DT);
+		return { angle: Math.atan2(state.ball.vy, state.ball.vx), state };
+	}
+
+	it('goes any which way (all directions turn up)', () => {
+		const octants = new Set<number>();
+		for (let seed = 1; seed <= 80; seed++) {
+			const { angle } = firstServe(5, seed);
+			octants.add(Math.floor(((angle + Math.PI) / (2 * Math.PI)) * 8) % 8);
+		}
+		expect(octants.size).toBe(8);
+	});
+
+	it('on the 2-player court, never nearly straight at a wall, and toward both goals', () => {
+		const toward = new Set<unknown>();
+		for (let seed = 1; seed <= 80; seed++) {
+			const { angle, state } = firstServe(2, seed);
+			const sides = worldSides(state.shape);
+			for (const [i, kind] of state.arena.sides.entries()) {
+				if (kind.type !== 'wall') continue;
+				const into = -(Math.cos(angle) * sides[i].normal.x + Math.sin(angle) * sides[i].normal.y);
+				expect(into).toBeLessThanOrEqual(Math.cos((30 * Math.PI) / 180) + 1e-9);
+			}
+			toward.add(Math.cos(angle) > 0 ? 'right' : 'left');
+		}
+		expect(toward.size).toBe(2);
+	});
+});
+
 describe('human input', () => {
 	it('moves the paddle along its goal and stops at the ends', () => {
 		const state = createMatch({ players: [{ id: 'me' }, { id: 'b', ai: true }, { id: 'c', ai: true }] });

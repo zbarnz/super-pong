@@ -133,7 +133,7 @@ describe('Extra Ball', () => {
 		expect(along).toBeGreaterThan(0.1); // moved toward where the extra ball is coming in
 	});
 
-	it('spawns half as often as a normal powerup', () => {
+	it('spawns 70% as often as a normal powerup', () => {
 		const counts = new Map<string, number>();
 		const n = 20000;
 		for (let k = 0; k < n; k++) {
@@ -141,7 +141,7 @@ describe('Extra Ball', () => {
 			counts.set(kind, (counts.get(kind) ?? 0) + 1);
 		}
 		const normal = counts.get('shrinkOpponents')!;
-		expect(counts.get('extraBall')! / normal).toBeCloseTo(0.5, 2);
+		expect(counts.get('extraBall')! / normal).toBeCloseTo(0.7, 2);
 		for (const k of POWERUP_KINDS) if (k !== 'extraBall') expect(counts.get(k)! / normal).toBeCloseTo(1, 2);
 	});
 });

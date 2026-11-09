@@ -101,7 +101,8 @@ describe('Spin Arena', () => {
 		const state = match(6);
 		state.powerups.bubbles.push({ id: 1, kind: 'shrinkOpponents', x: 0.35, y: 0, age: 0 });
 		useSpin(state, 0);
-		state.ball.x = 9; // keep the ball out of the way of the area check
+		state.serveIn = 999; // no ball in play, so nothing collects the bubble
+		state.ball.x = 9; // and keep it out of the way of the area check
 		run(state, 3);
 		const b = state.powerups.bubbles[0];
 		expect(Math.hypot(b.x, b.y)).toBeCloseTo(0.35, 9); // same distance from the center

@@ -165,7 +165,8 @@ export function allBalls(state: MatchState): Ball[] {
 }
 
 export type MatchEvent =
-	| { type: 'serve'; toward: PlayerId }
+	/** `toward`: whose goal the serve is heading for (undefined if it's heading for a wall first). */
+	| { type: 'serve'; toward?: PlayerId }
 	| { type: 'paddleHit'; player: PlayerId }
 	| { type: 'bumperHit' }
 	| { type: 'wallHit' }
@@ -326,11 +327,10 @@ export function tick(state: MatchState, dt: number): MatchEvent[] {
 	if (!state.ballLive) {
 		state.serveIn -= dt;
 		if (state.serveIn > 0) return [...events, ...stepPowerups(state, dt)];
-		const goals = kinds.flatMap((k, i) => (k.type === 'goal' ? [i] : []));
-		const target = goals[Math.floor(nextRandom(state) * goals.length)];
-		serve(state.ball, sides[target], ballSpeedAt(0, state.tuning), randomFn(state));
+		const angle = serveAngle(state, sides);
+		serve(state.ball, angle, ballSpeedAt(0, state.tuning));
 		state.ballLive = true;
-		events.push({ type: 'serve', toward: playerAt(kinds, target)! });
+		events.push({ type: 'serve', toward: playerAt(kinds, firstSideHit(sides, kinds, angle)) });
 	}
 
 	// The speed-up clock only runs while the ball is in play.
@@ -481,6 +481,43 @@ function movePaddles(state: MatchState, sides: Side[], dt: number) {
 			pose.offset = Math.max(-1, Math.min(1, pose.offset + delta));
 		}
 	});
+}
+
+/** Most a serve can point toward a wall (radians off straight at it) before it's re-rolled. */
+const SERVE_WALL_MARGIN = (30 * Math.PI) / 180;
+
+/**
+ * A random serve direction. Anything goes, except nearly straight at a wall (only the 2-player
+ * court has walls): that would just bounce between the walls without ever reaching a goal.
+ */
+function serveAngle(state: MatchState, sides: Side[]): number {
+	const walls = sides.filter((_, i) => state.arena.sides[i].type === 'wall');
+	for (let attempt = 0; attempt < 50; attempt++) {
+		const angle = nextRandom(state) * Math.PI * 2;
+		const dir = { x: Math.cos(angle), y: Math.sin(angle) };
+		// Straight at a wall means moving against its inward normal.
+		const tooSteep = walls.some((w) => -(dir.x * w.normal.x + dir.y * w.normal.y) > Math.cos(SERVE_WALL_MARGIN));
+		if (!tooSteep) return angle;
+	}
+	return 0;
+}
+
+/** Index of the first side a ball leaving the center at `angle` would reach. */
+function firstSideHit(sides: Side[], kinds: SideKind<PlayerId>[], angle: number): number {
+	const dir = { x: Math.cos(angle), y: Math.sin(angle) };
+	let best = -1;
+	let soonest = Infinity;
+	sides.forEach((s, i) => {
+		if (kinds[i].type === 'none') return;
+		const toward = -(dir.x * s.normal.x + dir.y * s.normal.y);
+		if (toward <= 1e-9) return;
+		const t = depthOf(s, { x: 0, y: 0 }) / toward;
+		if (t < soonest) {
+			soonest = t;
+			best = i;
+		}
+	});
+	return best;
 }
 
 /**

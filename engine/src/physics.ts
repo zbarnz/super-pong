@@ -100,10 +100,8 @@ export function worldSides(shape: Shape): Side[] {
 	return sideGeometry(shape, ORIGIN, 1);
 }
 
-/** Launch the ball from the center toward the middle of side `target`, give or take 20°. */
-export function serve(ball: Ball, target: Side, speed: number, random: () => number = Math.random): void {
-	const base = Math.atan2(target.mid.y, target.mid.x);
-	const angle = base + (random() - 0.5) * ((40 * Math.PI) / 180);
+/** Launch the ball from the center at `angle` (radians). */
+export function serve(ball: Ball, angle: number, speed: number): void {
 	ball.x = 0;
 	ball.y = 0;
 	ball.sincePaddle = Infinity;

@@ -153,11 +153,16 @@ describe('paint in play', () => {
 
 describe('bots', () => {
 	/** A 4-player match with one bot (id 1) that's been handed Paint in `style`, ball in play. */
-	function botPainting(style?: BotPaintStyle, seed = 2, ballAcrossMiddle = false) {
+	function botPainting(style?: BotPaintStyle, seed = 2, ballAcrossMiddle = false, ballAtBot = false) {
 		const state = createMatch({ players: Array.from({ length: 4 }, (_, id) => ({ id, ai: id === 1 })), seed, powerups: { enabled: false } });
 		run(state, state.config.serveDelay + 0.3);
 		// Optionally put the ball on a path straight across the middle, where there's room to block it.
 		if (ballAcrossMiddle) Object.assign(state.ball, { x: -0.55, y: 0.05, vx: state.tuning.ballSpeed, vy: 0 });
+		if (ballAtBot) {
+			// Ball heading straight for the middle of the bot's goal.
+			const side = worldSides(state.shape)[state.arena.sides.findIndex((k) => k.type === 'goal' && k.player === 1)];
+			Object.assign(state.ball, { x: 0, y: 0, vx: -side.normal.x * state.tuning.ballSpeed, vy: -side.normal.y * state.tuning.ballSpeed });
+		}
 		state.players.get(1)!.held = { kind: 'paint', heldFor: 0 };
 		usePowerup(state, 1);
 		const effect = state.powerups.effects.find((e) => e.kind === 'paint')!;
@@ -180,7 +185,7 @@ describe('bots', () => {
 	});
 
 	it('shield: a straight wall in front of its own goal', () => {
-		const { state, points } = botPainting('shield');
+		const { state, points } = botPainting('shield', 2, false, true);
 		const mine = state.arena.sides.findIndex((k) => k.type === 'goal' && k.player === 1);
 		const side = worldSides(state.shape)[mine];
 		const depths = points.map((p) => (p.x - side.a.x) * side.normal.x + (p.y - side.a.y) * side.normal.y);
@@ -226,6 +231,20 @@ describe('bots', () => {
 		// Big: the face spans a good chunk of the arena (the old one with a head was ~0.3 across).
 		const span = Math.max(...points.map((p) => Math.hypot(p.x - c.x, p.y - c.y))) * 2;
 		expect(span).toBeGreaterThan(0.3);
+	});
+
+	it('smiley: turned a different way each time', () => {
+		const turns = new Set<number>();
+		for (let seed = 1; seed <= 12; seed++) {
+			const { effect } = botPainting('smiley', seed);
+			const [leftEye, rightEye, smile] = effect.paint!.plan!.strokes;
+			// Direction from between the eyes down to the middle of the smile = which way the face is turned.
+			const eyes = { x: (leftEye[0].x + rightEye[0].x) / 2, y: (leftEye[0].y + rightEye[0].y) / 2 };
+			const mouth = smile[Math.floor(smile.length / 2)];
+			const angle = Math.atan2(mouth.y - eyes.y, mouth.x - eyes.x);
+			turns.add(Math.floor(((angle + Math.PI) / (2 * Math.PI)) * 4) % 4);
+		}
+		expect(turns.size).toBeGreaterThanOrEqual(3); // spread across most quarter-turns
 	});
 
 	it('scribble: a wandering line using most of the ink', () => {

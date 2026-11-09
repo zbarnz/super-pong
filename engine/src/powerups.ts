@@ -40,7 +40,7 @@ export const POWERUPS: Readonly<Record<PowerupKind, PowerupInfo>> = Object.freez
 	freeRoam: { name: 'Free Roam', glyph: '✥', duration: 10, weight: 1 },
 	paint: { name: 'Paint', glyph: '✎', duration: 8, weight: 1 },
 	growPaddle: { name: 'Grow Paddle', glyph: '+', duration: 10, weight: 1 },
-	extraBall: { name: 'Extra Ball', glyph: '●', duration: 0, weight: 0.5, rare: true }
+	extraBall: { name: 'Extra Ball', glyph: '●', duration: 0, weight: 0.7, rare: true }
 });
 
 export const POWERUP_KINDS = Object.keys(POWERUPS) as PowerupKind[];
