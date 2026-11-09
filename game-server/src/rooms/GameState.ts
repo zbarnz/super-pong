@@ -83,6 +83,8 @@ export const GameState = schema(
 		tuning: t.string(),
 		bubbles: t.array(Bubble),
 		bubbleRadius: t.float32(),
+		/** Spin Arena: rotation since the arena was last at rest (0 = at rest). Clients hold the camera still by this much. */
+		spinAngle: t.float32(),
 		effects: t.array(Effect)
 	},
 	'GameState'

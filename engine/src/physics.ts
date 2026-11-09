@@ -77,6 +77,12 @@ export interface StepOptions {
 	tuning?: Tuning;
 	/** Random source for the stuck-ball rescue. Pass a seeded one for repeatable matches. */
 	random?: () => number;
+	/**
+	 * The whole arena is rotating about its center at this many radians per second (the Spin Arena
+	 * powerup). Bounces are worked out relative to the moving surface, so a wall sweeping into the
+	 * ball pushes it the way you'd expect.
+	 */
+	spin?: number;
 }
 
 const ORIGIN: Point = { x: 0, y: 0 };
@@ -100,12 +106,27 @@ export function serve(ball: Ball, target: Side, speed: number, random: () => num
 	ball.vy = Math.sin(angle) * speed;
 }
 
-/** Reflect `ball`'s velocity off a surface with normal (nx, ny), if it's moving into it. */
-function reflect(ball: Ball, nx: number, ny: number) {
-	const vn = dot(ball.vx, ball.vy, nx, ny);
+/**
+ * Velocity of the ball relative to a surface at the ball's position, when the arena spins at
+ * `spin` rad/s about the origin (a point p on a rotating surface moves at spin × p).
+ */
+function relative(ball: Ball, spin: number) {
+	return { x: ball.vx + spin * ball.y, y: ball.vy - spin * ball.x };
+}
+
+/** How fast the ball is approaching a surface with normal (nx, ny); negative = moving into it. */
+function approach(ball: Ball, nx: number, ny: number, spin: number): number {
+	const v = relative(ball, spin);
+	return dot(v.x, v.y, nx, ny);
+}
+
+/** Reflect `ball` off a (possibly moving) surface with normal (nx, ny), if it's moving into it. */
+function reflect(ball: Ball, nx: number, ny: number, spin = 0) {
+	const v = relative(ball, spin);
+	const vn = dot(v.x, v.y, nx, ny);
 	if (vn < 0) {
-		ball.vx -= 2 * vn * nx;
-		ball.vy -= 2 * vn * ny;
+		ball.vx = v.x - 2 * vn * nx - spin * ball.y;
+		ball.vy = v.y - 2 * vn * ny + spin * ball.x;
 	}
 }
 
@@ -114,7 +135,7 @@ function reflect(ball: Ball, nx: number, ny: number) {
  * colliders. Stops early (returning `goal`) as soon as the ball is fully past a goal line.
  */
 export function stepBall(ball: Ball, dt: number, opts: StepOptions): StepResult {
-	const { colliders, speed, tuning = DEFAULT_TUNING, random = Math.random } = opts;
+	const { colliders, speed, tuning = DEFAULT_TUNING, random = Math.random, spin = 0 } = opts;
 	const r = tuning.ballRadius;
 	const current = Math.hypot(ball.vx, ball.vy);
 	if (current > 1e-9) {
@@ -137,8 +158,8 @@ export function stepBall(ball: Ball, dt: number, opts: StepOptions): StepResult 
 				if (c.response === 'goal') {
 					if (d < -r) return { goal: c.tag, hits };
 				} else if (d < r) {
-					if (dot(ball.vx, ball.vy, c.normal.x, c.normal.y) < 0) hits.push(c.tag);
-					reflect(ball, c.normal.x, c.normal.y);
+					if (approach(ball, c.normal.x, c.normal.y, spin) < 0) hits.push(c.tag);
+					reflect(ball, c.normal.x, c.normal.y, spin);
 					ball.x += c.normal.x * (r - d);
 					ball.y += c.normal.y * (r - d);
 					ball.jam++;
@@ -150,14 +171,23 @@ export function stepBall(ball: Ball, dt: number, opts: StepOptions): StepResult 
 				if (dist < r + c.radius && dist > 1e-9) {
 					const nx = dx / dist;
 					const ny = dy / dist;
-					if (dot(ball.vx, ball.vy, nx, ny) < 0) hits.push(c.tag);
-					reflect(ball, nx, ny);
+					if (approach(ball, nx, ny, spin) < 0) hits.push(c.tag);
+					reflect(ball, nx, ny, spin);
 					ball.x = c.center.x + nx * (r + c.radius);
 					ball.y = c.center.y + ny * (r + c.radius);
 					ball.jam++;
 				}
 			} else {
-				collideCapsule(ball, c, r, speed, tuning, hits);
+				collideCapsule(ball, c, r, speed, tuning, hits, spin);
+			}
+		}
+
+		if (spin !== 0) {
+			// Bouncing off a moving surface changes the ball's speed; keep it at the rally speed.
+			const v = Math.hypot(ball.vx, ball.vy);
+			if (v > 1e-9) {
+				ball.vx *= speed / v;
+				ball.vy *= speed / v;
 			}
 		}
 
@@ -173,7 +203,15 @@ export function stepBall(ball: Ball, dt: number, opts: StepOptions): StepResult 
 	return { hits };
 }
 
-function collideCapsule(ball: Ball, c: CapsuleCollider, r: number, speed: number, tuning: Tuning, hits: ColliderTag[]) {
+function collideCapsule(
+	ball: Ball,
+	c: CapsuleCollider,
+	r: number,
+	speed: number,
+	tuning: Tuning,
+	hits: ColliderTag[],
+	spin: number
+) {
 	const ex = c.b.x - c.a.x;
 	const ey = c.b.y - c.a.y;
 	const len2 = ex * ex + ey * ey || 1;
@@ -187,7 +225,7 @@ function collideCapsule(ball: Ball, c: CapsuleCollider, r: number, speed: number
 
 	const nx = dx / dist;
 	const ny = dy / dist;
-	if (dot(ball.vx, ball.vy, nx, ny) < 0) {
+	if (approach(ball, nx, ny, spin) < 0) {
 		const aim = c.aim;
 		if (aim) {
 			const facing = dot(nx, ny, aim.normal.x, aim.normal.y) > 0.5;
@@ -199,10 +237,10 @@ function collideCapsule(ball: Ball, c: CapsuleCollider, r: number, speed: number
 				ball.vx = (aim.normal.x * Math.cos(angle) + aim.tangent.x * Math.sin(angle)) * speed;
 				ball.vy = (aim.normal.y * Math.cos(angle) + aim.tangent.y * Math.sin(angle)) * speed;
 			} else {
-				reflect(ball, nx, ny);
+				reflect(ball, nx, ny, spin);
 			}
 		} else {
-			reflect(ball, nx, ny);
+			reflect(ball, nx, ny, spin);
 		}
 		hits.push(c.tag);
 	}

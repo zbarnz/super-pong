@@ -41,6 +41,7 @@ export interface ArenaRoomState {
 	tuning: string;
 	bubbles: ArrayLike<RoomBubble> & Iterable<RoomBubble>;
 	bubbleRadius: number;
+	spinAngle: number;
 	effects: ArrayLike<RoomEffect> & Iterable<RoomEffect>;
 }
 
@@ -64,7 +65,7 @@ export type RoomEvent =
 	| { type: 'knockedOut'; player: string }
 	| { type: 'matchOver'; winner: string }
 	| { type: 'powerupCollected'; player: string; kind: PowerupKind; x: number; y: number }
-	| { type: 'powerupUsed'; player: string; kind: PowerupKind }
+	| { type: 'powerupUsed'; player: string; kind: PowerupKind; reversed?: boolean }
 	| { type: 'effectEnded'; kind: PowerupKind; owner: string };
 
 export type ArenaRoom = Room<any, ArenaRoomState>;

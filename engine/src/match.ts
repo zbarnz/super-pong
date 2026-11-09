@@ -43,6 +43,7 @@ import {
 	createPowerupState,
 	DEFAULT_POWERUP_CONFIG,
 	stepPowerups,
+	stepSpin,
 	type HeldPowerup,
 	type PowerupConfig,
 	type PowerupKind,
@@ -146,7 +147,8 @@ export type MatchEvent =
 	| { type: 'matchOver'; winner: PlayerId }
 	| { type: 'bubbleSpawned'; id: number; kind: PowerupKind }
 	| { type: 'powerupCollected'; player: PlayerId; kind: PowerupKind; x: number; y: number }
-	| { type: 'powerupUsed'; player: PlayerId; kind: PowerupKind }
+	/** `reversed`: a Spin Arena used while the arena was already spinning, switching its direction. */
+	| { type: 'powerupUsed'; player: PlayerId; kind: PowerupKind; reversed?: boolean }
 	| { type: 'effectEnded'; kind: PowerupKind; owner: PlayerId };
 
 export interface CreateMatchOptions {
@@ -174,7 +176,7 @@ export function createMatch({ players, seed = 1, config, tuning, powerups }: Cre
 		rng: seed >>> 0,
 		pendingOut: [],
 		powerupConfig: { ...DEFAULT_POWERUP_CONFIG, ...powerups },
-		powerups: { bubbles: [], effects: [], spawnIn: 0, nextId: 1 }
+		powerups: { bubbles: [], effects: [], spin: { velocity: 0, angle: 0 }, spawnIn: 0, nextId: 1 }
 	};
 	state.powerups = createPowerupState(state, state.powerupConfig);
 	state.serveIn = state.config.serveDelay;
@@ -267,9 +269,10 @@ export function tick(state: MatchState, dt: number): MatchEvent[] {
 	if (state.morph) return stepMorph(state, dt);
 
 	const events: MatchEvent[] = [];
+	applyEffects(state);
+	const spin = stepSpin(state, dt);
 	const sides = worldSides(state.shape);
 	const kinds = state.arena.sides;
-	applyEffects(state);
 	movePaddles(state, sides, dt);
 
 	if (!state.ballLive) {
@@ -289,7 +292,8 @@ export function tick(state: MatchState, dt: number): MatchEvent[] {
 		colliders: buildColliders(state, sides),
 		speed: ballSpeedAt(state.rallyTime, state.tuning),
 		tuning: state.tuning,
-		random: randomFn(state)
+		random: randomFn(state),
+		spin
 	});
 
 	for (const tag of result.hits) {

@@ -222,6 +222,7 @@ export class ArenaRoom extends Room<{ state: GameState }> {
 		s.ballLive = match.ballLive;
 		s.serveIn = match.ballLive ? 0 : Math.max(0, match.serveIn);
 		s.rallyTime = match.rallyTime;
+		s.spinAngle = match.powerups.spin.angle;
 		for (const [key, scale] of match.cornerScale) if (s.cornerScale.get(key) !== scale) s.cornerScale.set(key, scale);
 		for (const key of [...s.cornerScale.keys()]) if (!match.cornerScale.has(key)) s.cornerScale.delete(key);
 

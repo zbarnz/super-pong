@@ -6,6 +6,7 @@ import {
 	vertices,
 	worldSides,
 	type Arena,
+	type CreateMatchOptions,
 	type MatchState,
 	type Point,
 	type Shape
@@ -45,8 +46,8 @@ export function arenaOf(players: number): Arena<number> {
 	return createArena(Array.from({ length: players }, (_, i) => i));
 }
 
-export function aiMatch(players: number, seed = 1): MatchState {
-	return createMatch({ players: Array.from({ length: players }, (_, id) => ({ id, ai: true })), seed });
+export function aiMatch(players: number, seed = 1, options: Omit<CreateMatchOptions, 'players' | 'seed'> = {}): MatchState {
+	return createMatch({ players: Array.from({ length: players }, (_, id) => ({ id, ai: true })), seed, ...options });
 }
 
 /** Tick a match for `seconds`, returning nothing; for setting up state in tests. */
@@ -71,8 +72,13 @@ export interface SimStats {
 }
 
 /** Computer-vs-computer match through the real match loop. */
-export function simulate(players: number, seconds: number, seed = 1): SimStats {
-	const state = aiMatch(players, seed);
+export function simulate(
+	players: number,
+	seconds: number,
+	seed = 1,
+	options: Omit<CreateMatchOptions, 'players' | 'seed'> = {}
+): SimStats {
+	const state = aiMatch(players, seed, options);
 	const stats: SimStats = {
 		goals: 0,
 		paddleHits: 0,

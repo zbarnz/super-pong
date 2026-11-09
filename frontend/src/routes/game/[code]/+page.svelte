@@ -44,6 +44,7 @@
 		ball: Point;
 		poses: Map<string, PaddlePose>;
 		bubbles: { id: number; kind: PowerupKind; x: number; y: number }[];
+		spinAngle: number;
 	}
 
 	interface LobbyPlayer {
@@ -90,6 +91,11 @@
 	// Your own paddle is predicted locally so it responds instantly.
 	let predicted: number | undefined;
 	let sentInput: LaneInput = 0;
+	/**
+	 * How far the camera is turned to cancel your goal's movement during Spin Arena (so you see
+	 * the arena turn). Follows the spin while it lasts, then eases back to 0.
+	 */
+	let cameraSpin = 0;
 	const keys = new Set<string>();
 
 	let container: HTMLDivElement;
@@ -122,7 +128,8 @@
 				morphT: s.morphT,
 				ball: { x: s.ballX, y: s.ballY },
 				poses,
-				bubbles: [...(s.bubbles ?? [])].map((b) => ({ id: b.id, kind: b.kind, x: b.x, y: b.y }))
+				bubbles: [...(s.bubbles ?? [])].map((b) => ({ id: b.id, kind: b.kind, x: b.x, y: b.y })),
+				spinAngle: s.spinAngle ?? 0
 			});
 			if (snapshots.length > 30) snapshots = snapshots.slice(-30);
 		}
@@ -193,7 +200,10 @@
 			pops = [...pops, { x: e.x, y: e.y, radius: room?.state.bubbleRadius ?? 0.06, color, progress: 0, start }];
 			if (e.player === me) showToast(`You got ${POWERUPS[e.kind].name}! Press Space to use it`);
 		}
-		if (e.type === 'powerupUsed') showToast(`${e.player === me ? 'You' : name(e.player)} used ${POWERUPS[e.kind].name}`);
+		if (e.type === 'powerupUsed') {
+			const who = e.player === me ? 'You' : name(e.player);
+			showToast(e.reversed ? `${who} reversed the spin!` : `${who} used ${POWERUPS[e.kind].name}`);
+		}
 	}
 
 	function showToast(text: string) {
@@ -233,9 +243,14 @@
 				morphT: lerp(a.morphT, b.morphT, k),
 				ball: jumped ? b.ball : { x: lerp(a.ball.x, b.ball.x, k), y: lerp(a.ball.y, b.ball.y, k) },
 				poses,
-				// Bubbles change only by appearing or disappearing; show the older snapshot's set so a
-				// bubble vanishes when the (delayed) ball actually reaches it.
-				bubbles: a.bubbles
+				// Show the older snapshot's set of bubbles so one vanishes when the (delayed) ball actually
+				// reaches it, but slide each toward its newer position (they move when the arena spins).
+				bubbles: a.bubbles.map((ba) => {
+					const bb = b.bubbles.find((x) => x.id === ba.id);
+					return bb ? { ...ba, x: lerp(ba.x, bb.x, k), y: lerp(ba.y, bb.y, k) } : ba;
+				}),
+				// 0 means the spin just ended; don't blend from a big angle down to 0.
+				spinAngle: b.spinAngle === 0 || a.spinAngle === 0 ? b.spinAngle : lerp(a.spinAngle, b.spinAngle, k)
 			};
 		}
 		return snapshots[snapshots.length - 1];
@@ -269,14 +284,25 @@
 		if (!snap) return;
 		let view = viewOf(snap);
 
-		// Keep your goal on the left. Once you're out, the camera stays where it was.
+		// Controls always act as if your goal were on the left, even mid-spin when it isn't.
 		let mine = goalIndex(view.to, me);
 		if (mine < 0) mine = goalIndex(view.from, me);
 		if (mine >= 0) camera.faceLeft(view.sides[mine]);
+		else camera.rotation -= cameraSpin; // you're out: keep the last view, minus the spin added below
 
 		const up = keys.has('arrowup') || keys.has('w');
 		const down = keys.has('arrowdown') || keys.has('s');
 		const input = mine >= 0 && phase === 'playing' ? camera.laneInput(view.sides[mine], up === down ? 0 : up ? -1 : 1) : 0;
+
+		// What you see: while the arena spins, hold the camera still so you watch it turn (your goal
+		// included); once it stops, swing the camera back the shortest way so your goal is on the left.
+		if (snap.spinAngle !== 0) {
+			cameraSpin = snap.spinAngle;
+		} else if (cameraSpin !== 0) {
+			cameraSpin = Math.atan2(Math.sin(cameraSpin), Math.cos(cameraSpin)); // shortest way back
+			cameraSpin = Math.abs(cameraSpin) < 0.002 ? 0 : cameraSpin * Math.exp(-dt * 4);
+		}
+		camera.rotation += cameraSpin;
 		if (input !== sentInput) {
 			sentInput = input;
 			room.send('input', input);
