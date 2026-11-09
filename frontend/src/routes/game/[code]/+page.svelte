@@ -54,6 +54,7 @@
 		paint: { id: number; owner: string; a: Point; b: Point; expires: number }[];
 		clock: number;
 		extraBalls: { id: number; x: number; y: number }[];
+		wells: { id: number; owner: string; x: number; y: number; strength: number }[];
 	}
 
 	interface LobbyPlayer {
@@ -102,6 +103,9 @@
 	let sentInput = { lane: 0 as LaneInput, depth: 0 as LaneInput, turn: 0 as LaneInput };
 	/** You have Free Roam right now (←/→ move your paddle around, Q/E turn it). */
 	let roaming = false;
+	/** Gravity Well: you're choosing where to put yours, and seconds left to choose. */
+	let placingWell = false;
+	let placeSeconds = 0;
 	/** Paint: you're painting right now, how much ink is left (0..1) and seconds left to paint. */
 	let painting = false;
 	let ink = 0;
@@ -162,7 +166,8 @@
 					expires: p.expires
 				})),
 				clock: s.clock ?? 0,
-				extraBalls: [...(s.extraBalls ?? [])].map((b) => ({ id: b.id, x: b.x, y: b.y }))
+				extraBalls: [...(s.extraBalls ?? [])].map((b) => ({ id: b.id, x: b.x, y: b.y })),
+				wells: [...(s.wells ?? [])].map((w) => ({ id: w.id, owner: w.owner, x: w.x, y: w.y, strength: w.strength }))
 			});
 			if (snapshots.length > 30) snapshots = snapshots.slice(-30);
 		}
@@ -205,6 +210,9 @@
 
 		const kinds = [...(s.powerupKinds ?? [])] as PowerupKind[];
 		if (kinds.join() !== enabledPowerups.join()) enabledPowerups = kinds;
+		const myWell = [...(s.effects ?? [])].find((e) => e.kind === 'gravityWell' && e.owner === me && e.placing);
+		if (!!myWell !== placingWell) placingWell = !!myWell;
+		if (myWell && Math.ceil(myWell.remaining) !== placeSeconds) placeSeconds = Math.ceil(myWell.remaining);
 		const myPaint = [...(s.effects ?? [])].find((e) => e.kind === 'paint' && e.owner === me);
 		if (!!myPaint !== painting) {
 			painting = !!myPaint;
@@ -325,6 +333,11 @@
 					const ea = a.extraBalls.find((x) => x.id === eb.id);
 					if (!ea || Math.hypot(eb.x - ea.x, eb.y - ea.y) > TELEPORT_DISTANCE) return eb;
 					return { ...eb, x: lerp(ea.x, eb.x, k), y: lerp(ea.y, eb.y, k) };
+				}),
+				wells: b.wells.map((wb) => {
+					const wa = a.wells.find((x) => x.id === wb.id);
+					if (!wa) return wb;
+					return { ...wb, x: lerp(wa.x, wb.x, k), y: lerp(wa.y, wb.y, k), strength: lerp(wa.strength, wb.strength, k) };
 				})
 			};
 		}
@@ -476,6 +489,7 @@
 			bubbles,
 			pops: visiblePops,
 			extraBalls: snap.extraBalls,
+			wells: snap.wells.map((w) => ({ ...w, color: playerColor(state.players.get(w.owner)?.color ?? 0) })),
 			time: now,
 			paint: snap.paint.map((seg) => ({
 				a: seg.a,
@@ -484,7 +498,8 @@
 				alpha: Math.max(0, Math.min(1, (seg.expires - snap.clock) / PAINT.fade))
 			})),
 			paintRadius: PAINT.penRadius,
-			paintArea: painting ? powerupAreaPolygon(view.sides, view.to, tuning, DEFAULT_POWERUP_CONFIG, PAINT.penRadius) : undefined,
+			paintArea:
+				painting || placingWell ? powerupAreaPolygon(view.sides, view.to, tuning, DEFAULT_POWERUP_CONFIG, PAINT.penRadius) : undefined,
 			paintPreview: painting && stroke.length > 1 ? { points: stroke, color: playerColor(state.players.get(me)?.color ?? 0) } : undefined
 		});
 	}
@@ -519,6 +534,11 @@
 	}
 
 	function onPointerDown(e: PointerEvent) {
+		if (placingWell) {
+			e.preventDefault();
+			room?.send('placeWell', pointerToWorld(e));
+			return;
+		}
 		if (!painting) return;
 		e.preventDefault();
 		canvas.setPointerCapture?.(e.pointerId);
@@ -668,7 +688,7 @@
 		<div class="arena" bind:this={container}>
 			<canvas
 				bind:this={canvas}
-				class:painting
+				class:painting={painting || placingWell}
 				style="width: {size}px; height: {size}px"
 				on:pointerdown={onPointerDown}
 				on:pointermove={onPointerMove}
@@ -694,6 +714,12 @@
 		</div>
 		{#if phase === 'playing'}
 			<div class="powerbar">
+				{#if placingWell}
+					<div class="paintbar" title="Click inside the highlighted area">
+						<span>◎ Gravity Well: click the arena to place it</span>
+						<span class="secs">{placeSeconds}s</span>
+					</div>
+				{/if}
 				{#if painting}
 					<div class="paintbar" title="Drag on the arena to paint walls">
 						<span>✎ Paint: drag on the arena</span>

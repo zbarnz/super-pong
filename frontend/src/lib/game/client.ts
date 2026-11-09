@@ -48,6 +48,8 @@ export interface ArenaRoomState {
 	extraBalls: ArrayLike<{ id: number; x: number; y: number }> & Iterable<{ id: number; x: number; y: number }>;
 	bubbleRadius: number;
 	paint: ArrayLike<RoomPaint> & Iterable<RoomPaint>;
+	wells: ArrayLike<{ id: number; owner: string; x: number; y: number; strength: number }> &
+		Iterable<{ id: number; owner: string; x: number; y: number; strength: number }>;
 	clock: number;
 	spinAngle: number;
 	effects: ArrayLike<RoomEffect> & Iterable<RoomEffect>;
@@ -67,6 +69,8 @@ export interface RoomEffect {
 	remaining: number;
 	/** Paint: fraction of ink left. */
 	ink: number;
+	/** Gravity Well: still choosing where to put it. */
+	placing: boolean;
 }
 
 export interface RoomPaint {

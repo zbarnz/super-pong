@@ -39,8 +39,10 @@ import { alongPosition, defaultPose, depthOf, goalEnds, paddleFor, paddleTravel,
 import { glide, homePose, roamContext, roamStep, type RoamDelta } from './roam';
 import { serve, stepBall, worldSides, type Ball, type Collider } from './physics';
 import {
+	activeWells,
 	applyEffects,
 	clearBubbles,
+	clearWells,
 	createPowerupState,
 	DEFAULT_POWERUP_CONFIG,
 	isRoaming,
@@ -181,7 +183,8 @@ export type MatchEvent =
 	/** `reversed`: a Spin Arena used while the arena was already spinning, switching its direction. */
 	| { type: 'powerupUsed'; player: PlayerId; kind: PowerupKind; reversed?: boolean }
 	| { type: 'effectEnded'; kind: PowerupKind; owner: PlayerId }
-	| { type: 'painted'; player: PlayerId; id: number };
+	| { type: 'painted'; player: PlayerId; id: number }
+	| { type: 'wellPlaced'; player: PlayerId; x: number; y: number };
 
 export interface CreateMatchOptions {
 	players: { id: PlayerId; ai?: boolean }[];
@@ -288,9 +291,10 @@ function startMorph(state: MatchState, change: ArenaChange<PlayerId>, kind: Morp
 	state.morph = { change, kind, player, elapsed: 0 };
 	state.shape = change.start;
 	endRally(state);
-	// Bubble spots and paint are only valid for the old shape.
+	// Bubble spots, paint and gravity wells are only valid for the old shape.
 	clearBubbles(state);
 	clearPaint(state);
+	clearWells(state);
 	return [{ type: 'morphStart', kind, player }];
 }
 
@@ -338,11 +342,12 @@ export function tick(state: MatchState, dt: number): MatchEvent[] {
 	const colliders = buildColliders(state, sides, before);
 	const speed = ballSpeedAt(state.rallyTime, state.tuning);
 	const random = randomFn(state);
+	const wells = activeWells(state);
 
 	/** Move one ball, report what it hit, and return where it scored (if it did). */
 	const moveBall = (ball: Ball, setTouch: (id: PlayerId) => void) => {
 		const from = { x: ball.x, y: ball.y };
-		const result = stepBall(ball, dt, { colliders, speed, tuning: state.tuning, random, spin });
+		const result = stepBall(ball, dt, { colliders, speed, tuning: state.tuning, random, spin, wells });
 		for (const tag of result.hits) {
 			if (tag.type === 'paddle') {
 				const id = playerAt(kinds, tag.side)!;

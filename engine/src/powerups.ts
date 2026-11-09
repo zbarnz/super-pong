@@ -17,9 +17,18 @@ import { allBalls, type BallPath, type MatchEvent, type MatchState, type PlayerI
 import { PAINT, stepPaint, type PaintProgress, type PaintSegment } from './paint';
 import { worldSides } from './physics';
 import { nextRandom } from './rng';
+import type { GravityWell } from './gravity';
 import { inPowerupArea } from './zone';
 
-export type PowerupKind = 'shrinkOpponents' | 'removeBarriers' | 'spinArena' | 'freeRoam' | 'paint' | 'growPaddle' | 'extraBall';
+export type PowerupKind =
+	| 'shrinkOpponents'
+	| 'removeBarriers'
+	| 'spinArena'
+	| 'freeRoam'
+	| 'paint'
+	| 'growPaddle'
+	| 'extraBall'
+	| 'gravityWell';
 
 export interface PowerupInfo {
 	name: string;
@@ -40,8 +49,14 @@ export const POWERUPS: Readonly<Record<PowerupKind, PowerupInfo>> = Object.freez
 	freeRoam: { name: 'Free Roam', glyph: '✥', duration: 10, weight: 1 },
 	paint: { name: 'Paint', glyph: '✎', duration: 8, weight: 1 },
 	growPaddle: { name: 'Grow Paddle', glyph: '+', duration: 10, weight: 1 },
-	extraBall: { name: 'Extra Ball', glyph: '●', duration: 0, weight: 0.7, rare: true }
+	extraBall: { name: 'Extra Ball', glyph: '●', duration: 0, weight: 0.7, rare: true },
+	gravityWell: { name: 'Gravity Well', glyph: '◎', duration: 8, weight: 1 }
 });
+
+/** Gravity Well: seconds to pick a spot before it's dropped in the middle. */
+export const WELL_PLACE_TIME = 5;
+/** Gravity Well: seconds it takes to fade in and out. */
+const WELL_FADE = 0.6;
 
 export const POWERUP_KINDS = Object.keys(POWERUPS) as PowerupKind[];
 
@@ -115,6 +130,10 @@ export interface ActiveEffect {
 	dir?: 1 | -1;
 	/** Paint: ink left and where the pen is (see paint.ts). */
 	paint?: PaintProgress;
+	/** Gravity Well: still choosing where to put it (its time is the placing window). */
+	placing?: boolean;
+	/** Gravity Well: where it is, once placed. */
+	well?: { x: number; y: number };
 }
 
 /**
@@ -238,8 +257,9 @@ export function stepPowerups(state: MatchState, dt: number, paths: BallPath[] = 
 	const pu = state.powerups;
 	const events: MatchEvent[] = [];
 
-	// Effects
+	// Effects (a Gravity Well nobody placed in time drops in the middle)
 	for (const e of pu.effects) e.elapsed += dt;
+	for (const e of pu.effects) if (e.placing && e.elapsed >= e.duration) placeWell(state, e.owner, { x: 0, y: 0 }, true);
 	for (const e of pu.effects.filter((e) => e.elapsed >= e.duration)) {
 		events.push({ type: 'effectEnded', kind: e.kind, owner: e.owner });
 	}
@@ -303,6 +323,10 @@ export function usePowerup(state: MatchState, id: PlayerId): MatchEvent[] {
 	player.held = undefined;
 	const effect: ActiveEffect = { id: state.powerups.nextId++, kind, owner: id, elapsed: 0, duration: POWERUPS[kind].duration };
 	if (kind === 'paint') effect.paint = { ink: PAINT.ink };
+	if (kind === 'gravityWell') {
+		effect.placing = true;
+		effect.duration = WELL_PLACE_TIME;
+	}
 
 	let reversed = false;
 	if (kind === 'spinArena') {
@@ -333,6 +357,7 @@ export function usePowerup(state: MatchState, id: PlayerId): MatchEvent[] {
 		state.powerups.effects = state.powerups.effects.filter((e) => !(e.kind === kind && e.owner === id));
 	}
 	state.powerups.effects.push(effect);
+	if (kind === 'gravityWell' && player.ai) placeWell(state, id, botWellSpot(state, id));
 	applyEffects(state);
 	return [{ type: 'powerupUsed', player: id, kind, ...(reversed ? { reversed } : {}) }];
 }
@@ -388,6 +413,7 @@ export function stepSpin(state: MatchState, dt: number): { velocity: number; fin
 			turn(seg.b);
 		}
 		for (const e of state.powerups.effects) if (e.paint?.pen) turn((e.paint.pen = { ...e.paint.pen }));
+		for (const e of state.powerups.effects) if (e.well) turn((e.well = { ...e.well }));
 		for (const o of state.obstacles) {
 			if (o.shape === 'halfplane') {
 				o.point = { ...o.point };
@@ -447,6 +473,56 @@ export function applyEffects(state: MatchState): void {
 			});
 		}
 	}
+}
+
+/**
+ * Put `id`'s Gravity Well at `p`, if they're still choosing a spot and it's in the powerup area
+ * (`force` skips the area check, for dropping it in the middle when time runs out).
+ */
+export function placeWell(state: MatchState, id: PlayerId, p: { x: number; y: number }, force = false): MatchEvent[] {
+	const effect = state.powerups.effects.find((e) => e.kind === 'gravityWell' && e.owner === id && e.placing);
+	if (!effect) return [];
+	if (!force && !inPowerupArea(worldSides(state.shape), state.arena.sides, state.tuning, state.powerupConfig, p)) return [];
+	effect.placing = false;
+	effect.well = { x: p.x, y: p.y };
+	effect.elapsed = 0;
+	effect.duration = POWERUPS.gravityWell.duration;
+	return [{ type: 'wellPlaced', player: id, x: p.x, y: p.y }];
+}
+
+/** Gravity wells pulling right now, with their fade. */
+export function activeWells(state: MatchState): GravityWell[] {
+	return state.powerups.effects.flatMap((e) =>
+		e.well
+			? [{ x: e.well.x, y: e.well.y, strength: Math.max(0, Math.min(1, e.elapsed / WELL_FADE, (e.duration - e.elapsed) / WELL_FADE)) }]
+			: []
+	);
+}
+
+/**
+ * Where a bot puts its well: on the way from the middle of the arena to a random enemy goal, as far
+ * out as the powerup area allows, so it bends balls toward that goal.
+ */
+function botWellSpot(state: MatchState, id: PlayerId): { x: number; y: number } {
+	const sides = worldSides(state.shape);
+	const enemies = sides.filter((_, i) => {
+		const k = state.arena.sides[i];
+		return k.type === 'goal' && k.player !== id;
+	});
+	if (!enemies.length) return { x: 0, y: 0 };
+	const goal = enemies[Math.floor(nextRandom(state) * enemies.length)];
+	let best = { x: 0, y: 0 };
+	for (let t = 0; t <= 1; t += 0.02) {
+		const p = { x: goal.mid.x * t, y: goal.mid.y * t };
+		if (!inPowerupArea(sides, state.arena.sides, state.tuning, state.powerupConfig, p, 0.05)) break;
+		best = p;
+	}
+	return { x: best.x * 0.85, y: best.y * 0.85 };
+}
+
+/** Remove all gravity wells (e.g. when the arena changes shape). */
+export function clearWells(state: MatchState): void {
+	state.powerups.effects = state.powerups.effects.filter((e) => e.kind !== 'gravityWell');
 }
 
 /** Whether `id` can currently move their paddle off the goal line (Free Roam). */

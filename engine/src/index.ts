@@ -11,3 +11,4 @@ export * from './powerups';
 export * from './roam';
 export * from './zone';
 export * from './paint';
+export * from './gravity';

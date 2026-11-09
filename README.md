@@ -24,8 +24,9 @@ Each player holds one at a time. Current powerups: Shrink Opponents, Remove Barr
 mid-spin to reverse it) and Free Roam (go anywhere except right in front of an enemy goal: ←/→ or A/D to roam,
 Q/E to turn your paddle and aim) and Paint (drag on the arena to draw walls the ball bounces off, until your
 ink bar runs out; you can only paint in the open middle where bubbles spawn), Grow Paddle, and the rare gold
-Extra Ball (a second ball splits off the first and heads the opposite way). The lobby host picks which powerups
-can spawn. Powerups live in `engine/src/powerups.ts`; adding one is an entry in
+Extra Ball (a second ball splits off the first and heads the opposite way), and Gravity Well (click to place a
+point that bends the ball's path toward it without changing its speed or ever capturing it). The lobby host picks
+which powerups can spawn. Powerups live in `engine/src/powerups.ts`; adding one is an entry in
 `POWERUPS` plus its effect in `applyEffects`. Ideas still to build are in `powerup_ideas.md`.
 
 ## Running locally

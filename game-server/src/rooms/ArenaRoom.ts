@@ -1,6 +1,7 @@
 import { Room, type Client } from '@colyseus/core';
 import type { ArraySchema } from '@colyseus/schema';
 import {
+	activeWells,
 	createMatch,
 	encodeSide,
 	goalIndex,
@@ -9,6 +10,7 @@ import {
 	matchSnapshot,
 	paint,
 	PAINT,
+	placeWell,
 	POWERUP_KINDS,
 	setInput,
 	tick,
@@ -19,7 +21,7 @@ import {
 	type PowerupKind,
 	type SideKind
 } from '@superpong/engine';
-import { Bubble, Effect, ExtraBall, GameState, PaintSeg, Player } from './GameState.ts';
+import { Bubble, Effect, ExtraBall, GameState, PaintSeg, Player, Well } from './GameState.ts';
 
 const MAX_PLAYERS = 12;
 /** Goals a player can let in before being knocked out. The engine supports any number. */
@@ -90,6 +92,14 @@ export class ArenaRoom extends Room<{ state: GameState }> {
 			const { x, y } = (msg ?? {}) as { x?: unknown; y?: unknown };
 			if (typeof x === 'number' && typeof y === 'number' && Math.abs(x) <= 2 && Math.abs(y) <= 2) {
 				this.handleEvents(paint(this.match, client.sessionId, { x, y }));
+			}
+		});
+		// Gravity Well: { x, y } puts your well there (arena coordinates).
+		this.onMessage('placeWell', (client, msg: unknown) => {
+			if (!this.match || this.state.phase !== 'playing') return;
+			const { x, y } = (msg ?? {}) as { x?: unknown; y?: unknown };
+			if (typeof x === 'number' && typeof y === 'number' && Math.abs(x) <= 2 && Math.abs(y) <= 2) {
+				this.handleEvents(placeWell(this.match, client.sessionId, { x, y }));
 			}
 		});
 		// Host picks which powerups can spawn (between matches).
@@ -277,6 +287,16 @@ export class ArenaRoom extends Room<{ state: GameState }> {
 			out.owner = String(e.owner);
 			out.remaining = Math.max(0, e.duration - e.elapsed);
 			out.ink = e.paint ? e.paint.ink / PAINT.ink : 0;
+			out.placing = !!e.placing;
+		});
+		const wellEffects = match.powerups.effects.filter((e) => e.well);
+		const strengths = new Map(wellEffects.map((e, i) => [e.id, activeWells(match)[i]?.strength ?? 0]));
+		syncList(s.wells, wellEffects, () => new Well(), (out, e) => {
+			out.id = e.id;
+			out.owner = String(e.owner);
+			out.x = e.well!.x;
+			out.y = e.well!.y;
+			out.strength = strengths.get(e.id) ?? 0;
 		});
 		s.clock = match.time;
 		syncList(s.paint, match.powerups.paint, () => new PaintSeg(), (out, seg) => {

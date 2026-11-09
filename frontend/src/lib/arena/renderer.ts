@@ -108,6 +108,8 @@ export interface DrawOptions<P> {
 	pops?: DrawPop[];
 	/** Extra balls in play (Extra Ball powerup). */
 	extraBalls?: Point[];
+	/** Gravity wells: drawn as swirling vortexes in their owner's color. */
+	wells?: { x: number; y: number; strength: number; color: string }[];
 	/** Milliseconds, for animations like sparkles. */
 	time?: number;
 	/** Painted walls (Paint powerup). */
@@ -175,6 +177,45 @@ export function drawArena<P>(opts: DrawOptions<P>) {
 		ctx.strokeStyle = WALL_COLOR;
 		ctx.stroke();
 	});
+
+	// Gravity wells: rings drifting inward and spiral arms turning, fading with the well
+	const t = (opts.time ?? 0) / 1000;
+	for (const well of opts.wells ?? []) {
+		if (well.strength <= 0.01) continue;
+		const c = camera.toScreen(well);
+		const R = 0.16 * px;
+		ctx.strokeStyle = well.color;
+		ctx.lineWidth = 1.5 * k;
+		for (let i = 0; i < 3; i++) {
+			const phase = (t * 0.6 + i / 3) % 1; // 0 → 1 as a ring shrinks into the middle
+			ctx.globalAlpha = well.strength * phase * 0.6;
+			ctx.beginPath();
+			ctx.arc(c.x, c.y, R * (1 - phase) + 2 * k, 0, Math.PI * 2);
+			ctx.stroke();
+		}
+		ctx.globalAlpha = well.strength * 0.8;
+		ctx.lineWidth = 2 * k;
+		for (let arm = 0; arm < 3; arm++) {
+			ctx.beginPath();
+			for (let s = 0; s <= 16; s++) {
+				const f = s / 16;
+				const a = -t * 2.5 + (arm * Math.PI * 2) / 3 + f * 2.2;
+				const r = R * 0.75 * (1 - f) + 2 * k;
+				const x = c.x + Math.cos(a) * r;
+				const y = c.y + Math.sin(a) * r;
+				if (s) ctx.lineTo(x, y);
+				else ctx.moveTo(x, y);
+			}
+			ctx.stroke();
+		}
+		ctx.globalAlpha = well.strength;
+		ctx.fillStyle = '#0b0c10';
+		ctx.beginPath();
+		ctx.arc(c.x, c.y, 4 * k, 0, Math.PI * 2);
+		ctx.fill();
+		ctx.stroke();
+		ctx.globalAlpha = 1;
+	}
 
 	// Painted walls, then your stroke in progress
 	const paintWidth = Math.max(2, (opts.paintRadius ?? 0.012) * 2 * px);

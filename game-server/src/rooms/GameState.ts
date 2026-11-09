@@ -58,10 +58,26 @@ export const Effect = schema(
 		/** Seconds left. */
 		remaining: t.float32(),
 		/** Paint: fraction of ink left (0..1). */
-		ink: t.float32()
+		ink: t.float32(),
+		/** Gravity Well: still choosing where to put it. */
+		placing: t.boolean()
 	},
 	'Effect'
 );
+
+/** A Gravity Well pulling on the ball. */
+export const Well = schema(
+	{
+		id: t.uint32(),
+		owner: t.string(),
+		x: t.float32(),
+		y: t.float32(),
+		/** 0..1 fade. */
+		strength: t.float32()
+	},
+	'Well'
+);
+export type Well = SchemaType<typeof Well>;
 export type Effect = SchemaType<typeof Effect>;
 
 /** A painted wall segment (Paint powerup). */
@@ -118,6 +134,7 @@ export const GameState = schema(
 		tuning: t.string(),
 		bubbles: t.array(Bubble),
 		paint: t.array(PaintSeg),
+		wells: t.array(Well),
 		/** Seconds since the match began; paint fades by it. */
 		clock: t.float32(),
 		bubbleRadius: t.float32(),

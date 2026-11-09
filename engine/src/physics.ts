@@ -6,6 +6,7 @@
  * obstacles powerups have added, so new things to bounce off never need changes here.
  */
 import { sides as sideGeometry, type Point, type Shape, type Side } from './geometry';
+import { applyGravity, type GravityWell } from './gravity';
 import { DEFAULT_TUNING, type Tuning } from './tuning';
 
 export interface Ball {
@@ -89,6 +90,8 @@ export interface StepOptions {
 	 * ball pushes it the way you'd expect.
 	 */
 	spin?: number;
+	/** Gravity wells bending the ball's path (never its speed). */
+	wells?: GravityWell[];
 }
 
 const ORIGIN: Point = { x: 0, y: 0 };
@@ -160,7 +163,7 @@ function capsuleMotion(c: CapsuleCollider, ball: Ball, dt: number): CapsuleMotio
  * colliders. Stops early (returning `goal`) as soon as the ball is fully past a goal line.
  */
 export function stepBall(ball: Ball, dt: number, opts: StepOptions): StepResult {
-	const { colliders, speed, tuning = DEFAULT_TUNING, random = Math.random, spin = 0 } = opts;
+	const { colliders, speed, tuning = DEFAULT_TUNING, random = Math.random, spin = 0, wells = [] } = opts;
 	const r = tuning.ballRadius;
 	const current = Math.hypot(ball.vx, ball.vy);
 	if (current > 1e-9) {
@@ -181,6 +184,7 @@ export function stepBall(ball: Ball, dt: number, opts: StepOptions): StepResult 
 	for (let s = 0; s < steps; s++) {
 		ball.sincePaddle = (ball.sincePaddle ?? Infinity) + h;
 		ball.jam = (ball.jam ?? 0) * Math.exp(-h / tuning.jamMemory);
+		applyGravity(ball, wells, h);
 		ball.x += ball.vx * h;
 		ball.y += ball.vy * h;
 
