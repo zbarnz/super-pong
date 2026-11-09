@@ -8,3 +8,4 @@ export * from './rng';
 export * from './match';
 export * from './view';
 export * from './powerups';
+export * from './roam';

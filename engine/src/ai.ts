@@ -1,8 +1,9 @@
 /**
  * Computer opponents.
  */
-import type { Side } from './geometry';
+import type { Point, Side } from './geometry';
 import { alongOf, depthOf, paddleHalf, paddleTravel, type GoalEnds, type PaddlePose } from './paddle';
+import { roamValid, type RoamContext } from './roam';
 import type { Ball } from './physics';
 import { DEFAULT_TUNING, type Tuning } from './tuning';
 
@@ -36,70 +37,111 @@ export function aiOffset({ side, ends, pose, ball, dt, aim = 0, tuning = DEFAULT
 	return pose.offset + Math.max(-maxStep, Math.min(maxStep, target - pose.offset));
 }
 
-export interface RoamInput extends AiInput {
-	/** Deepest this paddle may go right now (see `maxDepth`). */
-	maxDepth: number;
+/** An enemy goal a roaming bot might aim at, and where that enemy's paddle is. */
+export interface AimTarget {
+	side: Side;
+	paddleCenter?: Point;
 }
 
-/** How far ahead (seconds) a roaming bot looks along the ball's path for somewhere to meet it. */
-const ROAM_LOOKAHEAD = 2;
-const ROAM_STEP = 1 / 30;
-/** While the ball heads away, a roaming bot waits this fraction of the way to its deepest spot. */
-const ROAM_READY = 0.4;
+export interface RoamAiInput {
+	ctx: RoamContext;
+	pose: PaddlePose;
+	ball: Ball;
+	targets: AimTarget[];
+}
 
 /**
- * Computer player with Free Roam: it can leave its goal line, so it goes to meet the ball.
+ * How roaming bots play, tuned by simulation: a bot with these settings concedes fewer goals than a
+ * normal bot at every arena size from 2 to 12 players, and sets up more goals in most. Bolder
+ * settings (waiting further out, meeting the ball deeper, turning harder to aim) all did worse,
+ * mostly in crowded arenas where the ball changes direction often.
+ */
+export const ROAM_AI = {
+	/** How far ahead (seconds) it looks along the ball's path for somewhere to meet it. */
+	lookahead: 2,
+	step: 1 / 30,
+	/** While the ball heads away, it waits this far out from its goal line. */
+	readyDepth: 0.047,
+	/** It won't go further than this from its goal line to meet the ball. */
+	maxInterceptDepth: 0.2,
+	/**
+	 * It turns at most this far (radians, ~14°) to aim a return. Turning hard shrinks how much of
+	 * the ball's path the paddle covers, which costs goals.
+	 */
+	maxAimAngle: 0.25
+};
+
+/**
+ * Where a computer player with Free Roam wants its paddle (along, depth and angle in its goal's
+ * frame). The match moves it there at paddle speed, sliding along the roam limits.
  *
  *  - Ball heading its way: follow the ball's straight-line path ahead and pick the earliest point
- *    the paddle can reach in time, at a depth it's allowed to be. Meeting the ball early gives
- *    opponents less time to react, and lets it cut off balls headed for a neighbour's goal.
- *    It only meets balls coming at the paddle's face, so it never knocks one into its own goal.
- *  - Ball heading away: move partway out and track it sideways, ready to pounce.
- *  - Ball got behind the paddle: retreat to the goal line and defend normally.
+ *    it can reach in time where the paddle would be legal. Meeting the ball early gives opponents
+ *    less time to react, and lets it cut off balls headed for a neighbour's goal.
+ *  - It turns the paddle (a little) so a dead-center hit sends the ball toward the most open enemy
+ *    goal: the one whose paddle is furthest from the spot it aims at.
+ *  - Ball heading away: wait at `readyDepth`, tracking it sideways.
+ *  - Ball behind the paddle: retreat to the goal line and defend normally.
  *
- * Paths are re-planned every tick, so bounces off walls or other paddles are picked up as they happen.
- * Returns the paddle's new offset and depth.
+ * Re-planned every tick, so bounces are picked up as they happen.
  */
-export function aiFreeRoam({ side, ends, pose, ball, dt, aim = 0, tuning = DEFAULT_TUNING, maxDepth }: RoamInput): {
-	offset: number;
-	depth: number;
-} {
+export function aiRoamTarget({ ctx, pose, ball, targets }: RoamAiInput): { along: number; depth: number; angle: number } {
+	const { tuning } = ctx;
+	const side = ctx.sides[ctx.mine];
 	const speed = tuning.paddleSpeed * tuning.aiSkill;
-	const inset = tuning.paddleInset;
-	const half = paddleHalf(side, pose, tuning);
-	const travelAt = (depth: number) => paddleTravel(side, ends, { ...pose, depth }, tuning);
-	const currentAlong = pose.offset * travelAt(pose.depth);
-	/** Paddle-center depth that puts its face against a ball at depth `d`. */
-	const meet = (d: number) => d - tuning.ballRadius - tuning.paddleRadius;
+	const reach = tuning.ballRadius + tuning.paddleRadius;
+	const along = pose.along ?? 0;
+	const ballAlong = alongOf(side, ball);
+	const defend = { along: ballAlong, depth: tuning.paddleInset, angle: 0 };
 
-	const ballDepth = depthOf(side, ball);
+	if (depthOf(side, ball) - reach < pose.depth) return defend; // the ball got behind us
 	const incoming = ball.vx * side.normal.x + ball.vy * side.normal.y < 0;
-	let target = { depth: inset + (maxDepth - inset) * ROAM_READY, along: alongOf(side, ball) };
+	if (!incoming) return { along: ballAlong, depth: ROAM_AI.readyDepth, angle: 0 };
 
-	if (meet(ballDepth) < pose.depth) {
-		// The ball is level with or behind the paddle: get back and defend the goal.
-		target = { depth: inset, along: alongOf(side, ball) - aim * half };
-	} else if (incoming) {
-		target = { depth: inset, along: alongOf(side, ball) - aim * half }; // fallback: classic defense
-		for (let t = ROAM_STEP; t <= ROAM_LOOKAHEAD; t += ROAM_STEP) {
-			const p = { x: ball.x + ball.vx * t, y: ball.y + ball.vy * t };
-			const depth = meet(depthOf(side, p));
-			if (depth < inset) break; // it'll reach the goal line first; the fallback covers that
-			if (depth > maxDepth) continue; // still too far out to reach
-			const along = alongOf(side, p) - aim * half;
-			if (Math.abs(along) > travelAt(depth)) continue; // outside the room at that depth
-			const needed = Math.max(Math.abs(depth - pose.depth), Math.abs(along - currentAlong)) / speed;
-			if (needed <= t) {
-				target = { depth, along };
-				break;
-			}
+	for (let t = ROAM_AI.step; t <= ROAM_AI.lookahead; t += ROAM_AI.step) {
+		const p = { x: ball.x + ball.vx * t, y: ball.y + ball.vy * t };
+		if (depthOf(side, p) - reach < tuning.paddleInset) break; // reaches the goal line first: defend
+
+		// Face the paddle toward where we want the ball to go, then put its center so the ball hits dead on.
+		const goal = bestAim(p, targets);
+		const angle = goal ? faceAngle(side, goal, p, Math.min(tuning.roamMaxAngle, ROAM_AI.maxAimAngle)) : 0;
+		const nx = side.normal.x * Math.cos(angle) - side.normal.y * Math.sin(angle);
+		const ny = side.normal.x * Math.sin(angle) + side.normal.y * Math.cos(angle);
+		const center = { x: p.x - nx * reach, y: p.y - ny * reach };
+		const candidate: PaddlePose = { ...pose, along: alongOf(side, center), depth: depthOf(side, center), angle };
+		if (candidate.depth > ROAM_AI.maxInterceptDepth || !roamValid(ctx, candidate)) continue;
+
+		const moveTime = Math.max(Math.abs(candidate.along! - along), Math.abs(candidate.depth - pose.depth)) / speed;
+		const turnTime = Math.abs(angle - pose.angle) / tuning.roamTurnSpeed;
+		if (Math.max(moveTime, turnTime) <= t) return { along: candidate.along!, depth: candidate.depth, angle };
+	}
+	return defend;
+}
+
+/** The spot on an enemy goal furthest from that enemy's paddle, across all enemies. */
+function bestAim(from: Point, targets: AimTarget[]): Point | undefined {
+	let best: Point | undefined;
+	let bestGap = -Infinity;
+	for (const { side, paddleCenter } of targets) {
+		const paddleAlong = paddleCenter ? alongOf(side, paddleCenter) : 0;
+		// Aim at the far end of the goal from their paddle (but not right into the corner).
+		const aimAlong = (paddleAlong > 0 ? -1 : 1) * side.length * 0.3;
+		const gap = Math.abs(aimAlong - paddleAlong);
+		const point = { x: side.mid.x + side.tangent.x * aimAlong, y: side.mid.y + side.tangent.y * aimAlong };
+		// Prefer open goals; slightly prefer nearer ones (less time for them to react).
+		const score = gap - 0.2 * Math.hypot(point.x - from.x, point.y - from.y);
+		if (score > bestGap) {
+			bestGap = score;
+			best = point;
 		}
 	}
+	return best;
+}
 
-	const step = speed * dt;
-	const depth = pose.depth + Math.max(-step, Math.min(step, Math.min(maxDepth, Math.max(inset, target.depth)) - pose.depth));
-	const travel = travelAt(depth);
-	const along = currentAlong + Math.max(-step, Math.min(step, target.along - currentAlong));
-	const offset = travel > 1e-6 ? Math.max(-1, Math.min(1, along / travel)) : 0;
-	return { offset, depth };
+/** Paddle angle (relative to our goal line) whose face points from `from` toward `to`, within ±max. */
+function faceAngle(side: Side, to: Point, from: Point, max: number): number {
+	const want = Math.atan2(to.y - from.y, to.x - from.x);
+	const base = Math.atan2(side.normal.y, side.normal.x);
+	const diff = Math.atan2(Math.sin(want - base), Math.cos(want - base));
+	return Math.max(-max, Math.min(max, diff));
 }

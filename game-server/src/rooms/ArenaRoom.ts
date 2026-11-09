@@ -7,12 +7,14 @@ import {
 	knockOut,
 	livesLeft,
 	matchSnapshot,
+	POWERUP_KINDS,
 	setInput,
 	tick,
 	usePowerup,
 	type LaneInput,
 	type MatchEvent,
 	type MatchState,
+	type PowerupKind,
 	type SideKind
 } from '@superpong/engine';
 import { Bubble, Effect, GameState, Player } from './GameState.ts';
@@ -63,15 +65,24 @@ export class ArenaRoom extends Room<{ state: GameState }> {
 		this.state.livesPerPlayer = LIVES;
 		this.state.maxPlayers = MAX_PLAYERS;
 		this.state.morphT = 1;
+		this.state.powerupKinds.push(...POWERUP_KINDS);
 		// Private lobbies are reachable only by code; public ones are used for quick match.
 		if (options.private) await this.setPrivate(true);
 
-		// { lane, depth }: slide along the goal, and (with Free Roam) move off the goal line. Each -1, 0 or 1.
+		// { lane, depth, turn }: slide along the goal; with Free Roam also move off the goal line and
+		// turn the paddle. Each -1, 0 or 1.
 		this.onMessage('input', (client, msg: unknown) => {
 			if (!this.match || typeof msg !== 'object' || msg === null) return;
-			const { lane, depth } = msg as { lane?: unknown; depth?: unknown };
+			const { lane, depth, turn = 0 } = msg as { lane?: unknown; depth?: unknown; turn?: unknown };
 			const valid = (v: unknown): v is LaneInput => v === -1 || v === 0 || v === 1;
-			if (valid(lane) && valid(depth)) setInput(this.match, client.sessionId, lane, depth);
+			if (valid(lane) && valid(depth) && valid(turn)) setInput(this.match, client.sessionId, lane, depth, turn);
+		});
+		// Host picks which powerups can spawn (between matches).
+		this.onMessage('setPowerups', (client, kinds: unknown) => {
+			if (!this.isHost(client) || this.state.phase === 'playing' || !Array.isArray(kinds)) return;
+			const chosen = POWERUP_KINDS.filter((k) => kinds.includes(k));
+			this.state.powerupKinds.clear();
+			this.state.powerupKinds.push(...chosen);
 		});
 		this.onMessage('usePowerup', (client) => {
 			if (this.match && this.state.phase === 'playing') this.handleEvents(usePowerup(this.match, client.sessionId));
@@ -143,6 +154,9 @@ export class ArenaRoom extends Room<{ state: GameState }> {
 		player.offset = 0;
 		player.lengthScale = 1;
 		player.depth = 0;
+		player.angle = 0;
+		player.free = false;
+		player.along = 0;
 		return player;
 	}
 
@@ -181,7 +195,8 @@ export class ArenaRoom extends Room<{ state: GameState }> {
 		this.match = createMatch({
 			players: ids.map((id) => ({ id, ai: this.state.players.get(id)!.bot })),
 			seed: Math.floor(Math.random() * 2 ** 32),
-			config: { lives: LIVES, maxPlayers: MAX_PLAYERS }
+			config: { lives: LIVES, maxPlayers: MAX_PLAYERS },
+			powerups: { kinds: [...this.state.powerupKinds] as PowerupKind[], enabled: this.state.powerupKinds.length > 0 }
 		});
 		this.match.serveIn = START_COUNTDOWN;
 		this.state.tuning = JSON.stringify(this.match.tuning);
@@ -257,6 +272,9 @@ export class ArenaRoom extends Room<{ state: GameState }> {
 			p.offset = mp.paddle.offset;
 			p.lengthScale = mp.paddle.lengthScale;
 			p.depth = mp.paddle.depth;
+			p.angle = mp.paddle.angle;
+			p.free = mp.paddle.along !== undefined;
+			p.along = mp.paddle.along ?? 0;
 		}
 	}
 }

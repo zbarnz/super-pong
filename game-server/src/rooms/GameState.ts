@@ -14,10 +14,13 @@ export const Player = schema(
 		lives: t.uint8(),
 		/** Powerup they're holding ('' = none); see engine PowerupKind. */
 		powerup: t.string(),
-		/** Paddle pose (see engine PaddlePose). */
+		/** Paddle pose (see engine PaddlePose). `along` only means something when `free` (Free Roam). */
 		offset: t.float32(),
 		lengthScale: t.float32(),
-		depth: t.float32()
+		depth: t.float32(),
+		angle: t.float32(),
+		free: t.boolean(),
+		along: t.float32()
 	},
 	'Player'
 );
@@ -60,6 +63,8 @@ export const GameState = schema(
 		winner: t.string(),
 		livesPerPlayer: t.uint8(),
 		maxPlayers: t.uint8(),
+		/** Powerups the host has switched on for the next match (engine PowerupKind values). */
+		powerupKinds: t.array('string'),
 		players: t.map(Player),
 
 		// ─── Match snapshot ─────────────────────────────────────────────────

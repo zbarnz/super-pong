@@ -18,6 +18,10 @@ export interface RoomPlayer {
 	offset: number;
 	lengthScale: number;
 	depth: number;
+	angle: number;
+	/** In Free Roam placement; `along` is its position along the goal. */
+	free: boolean;
+	along: number;
 }
 
 export interface ArenaRoomState {
@@ -26,6 +30,7 @@ export interface ArenaRoomState {
 	winner: string;
 	livesPerPlayer: number;
 	maxPlayers: number;
+	powerupKinds: ArrayLike<string> & Iterable<string>;
 	players: Map<string, RoomPlayer>;
 	shapeOffset: number;
 	spans: ArrayLike<number> & Iterable<number>;

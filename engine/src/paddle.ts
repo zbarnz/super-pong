@@ -1,6 +1,8 @@
 /**
- * Paddle geometry. A paddle guards one goal: it slides along the goal (`offset`), sits `depth`
- * in front of the goal line, and is `lengthScale` times its normal length.
+ * Paddle geometry. A paddle guards one goal. Normally it slides along a lane in front of the goal
+ * (`offset`, -1..1 of the lane). With Free Roam it can go anywhere (`along`, in world units), and
+ * turn (`angle`). Everything is measured in the frame of its own goal, so it moves with the arena
+ * when the arena spins.
  */
 import type { SideKind } from './arena';
 import type { Point, Side } from './geometry';
@@ -11,12 +13,19 @@ export interface PaddlePose {
 	offset: number;
 	/** 1 = normal length. */
 	lengthScale: number;
-	/** Distance from the goal line to the paddle's center line. */
+	/** Distance from the goal line to the paddle's center. */
 	depth: number;
+	/** Turn relative to the goal line, radians (0 = parallel to it). */
+	angle: number;
+	/**
+	 * Free placement (Free Roam): distance of the center along the goal from its middle, in world
+	 * units. When set, it replaces `offset` and the lane limits.
+	 */
+	along?: number;
 }
 
 export function defaultPose(tuning: Tuning = DEFAULT_TUNING): PaddlePose {
-	return { offset: 0, lengthScale: 1, depth: tuning.paddleInset };
+	return { offset: 0, lengthScale: 1, depth: tuning.paddleInset, angle: 0 };
 }
 
 export interface Paddle {
@@ -25,6 +34,9 @@ export interface Paddle {
 	center: Point;
 	/** Half the segment length (not counting the rounded caps). */
 	half: number;
+	/** Direction from a to b, and the direction the paddle's face points (into the arena). */
+	tangent: Point;
+	normal: Point;
 }
 
 /** What's at each end of a goal: another goal or a wall, and the bumper radius there (0 = none). */
@@ -96,38 +108,30 @@ export function paddleTravel(side: Side, ends: GoalEnds, pose: PaddlePose, tunin
 	return Math.max(0, side.length / 2 - half - clearance);
 }
 
+/** Where the paddle's center is along its goal, in world units from the goal's middle. */
+export function alongPosition(side: Side, ends: GoalEnds, pose: PaddlePose, tuning: Tuning = DEFAULT_TUNING): number {
+	return pose.along ?? Math.max(-1, Math.min(1, pose.offset)) * paddleTravel(side, ends, pose, tuning);
+}
+
 export function paddleFor(side: Side, ends: GoalEnds, pose: PaddlePose, tuning: Tuning = DEFAULT_TUNING): Paddle {
 	const half = paddleHalf(side, pose, tuning);
-	const along = Math.max(-1, Math.min(1, pose.offset)) * paddleTravel(side, ends, pose, tuning);
+	const along = alongPosition(side, ends, pose, tuning);
 	const center = {
 		x: side.mid.x + side.tangent.x * along + side.normal.x * pose.depth,
 		y: side.mid.y + side.tangent.y * along + side.normal.y * pose.depth
 	};
+	const c = Math.cos(pose.angle);
+	const s = Math.sin(pose.angle);
+	const tangent = { x: side.tangent.x * c - side.tangent.y * s, y: side.tangent.x * s + side.tangent.y * c };
+	const normal = { x: side.normal.x * c - side.normal.y * s, y: side.normal.x * s + side.normal.y * c };
 	return {
-		a: { x: center.x - side.tangent.x * half, y: center.y - side.tangent.y * half },
-		b: { x: center.x + side.tangent.x * half, y: center.y + side.tangent.y * half },
+		a: { x: center.x - tangent.x * half, y: center.y - tangent.y * half },
+		b: { x: center.x + tangent.x * half, y: center.y + tangent.y * half },
 		center,
-		half
+		half,
+		tangent,
+		normal
 	};
-}
-
-/**
- * The deepest a paddle can sit in front of its goal and still fit: the arena narrows toward the
- * middle, so past some depth there's no room left for the paddle between the corners. Capped at
- * `tuning.roamMaxDepth`.
- */
-export function maxDepth(side: Side, ends: GoalEnds, pose: PaddlePose, tuning: Tuning = DEFAULT_TUNING): number {
-	const fits = (depth: number) => paddleTravel(side, ends, { ...pose, depth }, tuning) > 0.01;
-	let lo = tuning.paddleInset;
-	let hi = Math.max(lo, tuning.roamMaxDepth);
-	if (fits(hi)) return hi;
-	if (!fits(lo)) return lo;
-	for (let i = 0; i < 30; i++) {
-		const mid = (lo + hi) / 2;
-		if (fits(mid)) lo = mid;
-		else hi = mid;
-	}
-	return lo;
 }
 
 /** Distance of `p` in front of the goal line (into the arena). */

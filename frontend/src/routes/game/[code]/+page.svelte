@@ -9,9 +9,11 @@
 		DEFAULT_TUNING,
 		goalEnds,
 		goalIndex,
-		maxDepth,
 		paddleTravel,
+		POWERUP_KINDS,
 		POWERUPS,
+		roamContext,
+		roamStep,
 		type ArenaView,
 		type LaneInput,
 		type PaddlePose,
@@ -90,10 +92,12 @@
 	let flash: { id: string; until: number } | undefined;
 
 	// Your own paddle is predicted locally so it responds instantly.
-	let predicted: { offset: number; depth: number } | undefined;
-	let sentInput = { lane: 0 as LaneInput, depth: 0 as LaneInput };
-	/** You have Free Roam right now (←/→ move your paddle off the goal line). */
+	let predicted: PaddlePose | undefined;
+	let sentInput = { lane: 0 as LaneInput, depth: 0 as LaneInput, turn: 0 as LaneInput };
+	/** You have Free Roam right now (←/→ move your paddle around, Q/E turn it). */
 	let roaming = false;
+	/** Powerups the host has switched on for the next match. */
+	let enabledPowerups: PowerupKind[] = [...POWERUP_KINDS];
 	/**
 	 * How far the camera is turned to cancel your goal's movement during Spin Arena (so you see
 	 * the arena turn). Follows the spin while it lasts, then eases back to 0.
@@ -121,7 +125,9 @@
 		}
 		if (s.phase === 'playing' || s.phase === 'finished') {
 			const poses = new Map<string, PaddlePose>();
-			for (const [id, p] of s.players) poses.set(id, { offset: p.offset, lengthScale: p.lengthScale, depth: p.depth });
+			for (const [id, p] of s.players) {
+				poses.set(id, { offset: p.offset, lengthScale: p.lengthScale, depth: p.depth, angle: p.angle ?? 0, along: p.free ? p.along : undefined });
+			}
 			snapshots.push({
 				at: performance.now(),
 				offset: s.shapeOffset,
@@ -173,6 +179,8 @@
 		}
 		if (amHost !== (s.host === me)) amHost = s.host === me;
 
+		const kinds = [...(s.powerupKinds ?? [])] as PowerupKind[];
+		if (kinds.join() !== enabledPowerups.join()) enabledPowerups = kinds;
 		const nowRoaming = [...(s.effects ?? [])].some((e) => e.kind === 'freeRoam' && e.owner === me);
 		if (nowRoaming !== roaming) roaming = nowRoaming;
 		const held = (s.players.get(me)?.powerup ?? '') as PowerupKind | '';
@@ -237,7 +245,17 @@
 			const poses = new Map<string, PaddlePose>();
 			for (const [id, pb] of b.poses) {
 				const pa = a.poses.get(id);
-				poses.set(id, pa ? { ...pb, offset: lerp(pa.offset, pb.offset, k), depth: lerp(pa.depth, pb.depth, k) } : pb);
+				if (!pa) {
+					poses.set(id, pb);
+					continue;
+				}
+				poses.set(id, {
+					...pb,
+					offset: lerp(pa.offset, pb.offset, k),
+					depth: lerp(pa.depth, pb.depth, k),
+					angle: lerp(pa.angle, pb.angle, k),
+					along: pa.along !== undefined && pb.along !== undefined ? lerp(pa.along, pb.along, k) : pb.along
+				});
 			}
 			return {
 				at: renderAt,
@@ -261,7 +279,7 @@
 		return snapshots[snapshots.length - 1];
 	}
 
-	function viewOf(snap: Snapshot, mine?: { offset: number; depth: number }): ArenaView<string> {
+	function viewOf(snap: Snapshot, mine?: PaddlePose): ArenaView<string> {
 		return arenaView<string>({
 			shape: { offset: snap.offset, spans: snap.spans },
 			from: snap.from.map(decodeSide),
@@ -303,6 +321,10 @@
 		const left = keys.has('arrowleft') || keys.has('a');
 		const right = keys.has('arrowright') || keys.has('d');
 		const depthInput: LaneInput = playing && left !== right ? (right ? 1 : -1) : 0;
+		// Q/E turn the paddle (counter-clockwise / clockwise on screen).
+		const q = keys.has('q');
+		const e = keys.has('e');
+		const turnInput: LaneInput = playing && q !== e ? (e ? 1 : -1) : 0;
 
 		// What you see: while the arena spins, hold the camera still so you watch it turn (your goal
 		// included); once it stops, swing the camera back the shortest way so your goal is on the left.
@@ -313,8 +335,8 @@
 			cameraSpin = Math.abs(cameraSpin) < 0.002 ? 0 : cameraSpin * Math.exp(-dt * 4);
 		}
 		camera.rotation += cameraSpin;
-		if (input !== sentInput.lane || depthInput !== sentInput.depth) {
-			sentInput = { lane: input, depth: depthInput };
+		if (input !== sentInput.lane || depthInput !== sentInput.depth || turnInput !== sentInput.turn) {
+			sentInput = { lane: input, depth: depthInput, turn: turnInput };
 			room.send('input', sentInput);
 		}
 
@@ -322,26 +344,42 @@
 		// and ease back to the server's position whenever you're not pressing anything.
 		const serverMine = snapshots[snapshots.length - 1]?.poses.get(me);
 		if (mine >= 0 && serverMine) {
-			predicted ??= { offset: serverMine.offset, depth: serverMine.depth };
-			const side = view.sides[mine];
-			const kinds = view.to;
-			const scale = (key: string) => room?.state.cornerScale.get(key) ?? 1;
-			const ends = goalEnds(kinds, mine, (v) => bumperRadiusAt(kinds, v, tuning, scale));
 			const ease = Math.min(1, dt * 12);
-			if (roaming && depthInput !== 0) {
-				const deepest = maxDepth(side, ends, { ...serverMine, depth: predicted.depth }, tuning);
-				const depth = predicted.depth + depthInput * tuning.paddleSpeed * dt;
-				predicted.depth = Math.max(tuning.paddleInset, Math.min(deepest, depth));
-			} else {
-				predicted.depth = lerp(predicted.depth, serverMine.depth, ease);
-			}
-			if (input !== 0) {
-				const travel = paddleTravel(side, ends, { ...serverMine, depth: predicted.depth }, tuning);
-				if (travel > 0) {
-					predicted.offset = Math.max(-1, Math.min(1, predicted.offset + (input * tuning.paddleSpeed * dt) / travel));
+			const step = tuning.paddleSpeed * dt;
+			if (roaming) {
+				// Free Roam: the engine's own movement rules, so you slide along limits exactly like the server.
+				const ctx = roamContext(view.sides, view.to, mine, tuning, (v) => view.bumpers[v]);
+				if (predicted?.along === undefined) predicted = { ...serverMine };
+				if (input || depthInput || turnInput) {
+					predicted = roamStep(ctx, predicted, {
+						along: input * step,
+						depth: depthInput * step,
+						angle: turnInput * tuning.roamTurnSpeed * dt
+					});
+				} else if (serverMine.along !== undefined) {
+					predicted = {
+						...predicted,
+						along: lerp(predicted.along ?? serverMine.along, serverMine.along, ease),
+						depth: lerp(predicted.depth, serverMine.depth, ease),
+						angle: lerp(predicted.angle, serverMine.angle, ease)
+					};
 				}
+			} else if (serverMine.along !== undefined) {
+				predicted = { ...serverMine }; // gliding home after Free Roam: show where the server has it
 			} else {
-				predicted.offset = lerp(predicted.offset, serverMine.offset, ease);
+				// On the lane: predict sliding along the goal.
+				const side = view.sides[mine];
+				const kinds = view.to;
+				const scale = (key: string) => room?.state.cornerScale.get(key) ?? 1;
+				const ends = goalEnds(kinds, mine, (v) => bumperRadiusAt(kinds, v, tuning, scale));
+				let offset = predicted && predicted.along === undefined ? predicted.offset : serverMine.offset;
+				if (input !== 0) {
+					const travel = paddleTravel(side, ends, serverMine, tuning);
+					if (travel > 0) offset = Math.max(-1, Math.min(1, offset + (input * step) / travel));
+				} else {
+					offset = lerp(offset, serverMine.offset, ease);
+				}
+				predicted = { ...serverMine, offset };
 			}
 			view = viewOf(snap, predicted);
 		}
@@ -395,7 +433,7 @@
 			return;
 		}
 		const k = e.key.toLowerCase();
-		if (['w', 's', 'a', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) {
+		if (['w', 's', 'a', 'd', 'q', 'e', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) {
 			e.preventDefault();
 			keys.add(k);
 		}
@@ -406,6 +444,10 @@
 	}
 
 	const start = () => room?.send('start');
+	function togglePowerup(kind: PowerupKind) {
+		const next = enabledPowerups.includes(kind) ? enabledPowerups.filter((k) => k !== kind) : [...enabledPowerups, kind];
+		room?.send('setPowerups', next);
+	}
 	const addBot = () => room?.send('addBot');
 	const removeBot = (id: string) => room?.send('removeBot', id);
 
@@ -489,6 +531,22 @@
 					</li>
 				{/each}
 			</ul>
+			<fieldset class="powerups">
+				<legend>Powerups{amHost ? '' : ' (host picks)'}</legend>
+				{#each POWERUP_KINDS as kind}
+					<label>
+						<input
+							type="checkbox"
+							checked={enabledPowerups.includes(kind)}
+							disabled={!amHost}
+							on:change={() => togglePowerup(kind)}
+						/>
+						<span class="glyph small-glyph">{POWERUPS[kind].glyph}</span>
+						{POWERUPS[kind].name}
+					</label>
+				{/each}
+				{#if !enabledPowerups.length}<p class="hint">No powerups this match.</p>{/if}
+			</fieldset>
 			{#if amHost}
 				<div class="actions">
 					<button on:click={addBot} disabled={lobby.length >= maxPlayers}>+ Add bot</button>
@@ -538,7 +596,11 @@
 		{/if}
 		<p class="hint">
 			Your goal is on the left. Move with <kbd>↑</kbd>/<kbd>↓</kbd> or <kbd>W</kbd>/<kbd>S</kbd>.
-			{#if roaming}<strong class="roam">Free Roam: <kbd>←</kbd>/<kbd>→</kbd> or <kbd>A</kbd>/<kbd>D</kbd> to leave your goal line!</strong>{/if}
+			{#if roaming}
+				<strong class="roam">
+					Free Roam: <kbd>←</kbd>/<kbd>→</kbd> (<kbd>A</kbd>/<kbd>D</kbd>) roam the arena, <kbd>Q</kbd>/<kbd>E</kbd> turn your paddle
+				</strong>
+			{/if}
 		</p>
 	{/if}
 </main>
@@ -634,6 +696,28 @@
 		border: 1px solid #555;
 		border-radius: 3px;
 		padding: 0 4px;
+	}
+
+	.powerups {
+		text-align: left;
+		border: 1px solid #3a3f4b;
+		border-radius: 4px;
+		margin: 0 0 16px;
+		padding: 8px 12px;
+	}
+
+	.powerups label {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		padding: 3px 0;
+	}
+
+	.small-glyph {
+		width: 1.2em;
+		height: 1.2em;
+		line-height: 1.2em;
+		font-size: 0.85em;
 	}
 
 	.actions {
