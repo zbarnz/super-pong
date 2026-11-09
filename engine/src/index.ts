@@ -7,3 +7,4 @@ export * from './ai';
 export * from './rng';
 export * from './match';
 export * from './view';
+export * from './powerups';

@@ -5,18 +5,21 @@
 		arenaView,
 		bumperRadiusAt,
 		decodeSide,
+		DEFAULT_POWERUP_CONFIG,
 		DEFAULT_TUNING,
 		goalEnds,
 		goalIndex,
 		paddleTravel,
+		POWERUPS,
 		type ArenaView,
 		type LaneInput,
 		type PaddlePose,
 		type Point,
+		type PowerupKind,
 		type Tuning
 	} from '@superpong/engine';
 	import { connect, forget, type ArenaRoom, type ArenaRoomState, type RoomEvent } from '$lib/game/client';
-	import { Camera, drawArena, playerColor, prepareCanvas } from '$lib/arena/renderer';
+	import { Camera, drawArena, playerColor, prepareCanvas, type DrawPop } from '$lib/arena/renderer';
 	import SpeedClock from '$lib/arena/SpeedClock.svelte';
 
 	export let data: { code: string };
@@ -27,6 +30,8 @@
 	const TELEPORT_DISTANCE = 0.3;
 	const GOAL_FLASH_MS = 500;
 	const TOAST_MS = 2500;
+	const BUBBLE_GROW_MS = 300;
+	const POP_MS = 400;
 
 	/** One server update, copied out of the live (mutable) room state. */
 	interface Snapshot {
@@ -38,6 +43,7 @@
 		morphT: number;
 		ball: Point;
 		poses: Map<string, PaddlePose>;
+		bubbles: { id: number; kind: PowerupKind; x: number; y: number }[];
 	}
 
 	interface LobbyPlayer {
@@ -67,6 +73,14 @@
 	let toast = '';
 	let toastTimer: ReturnType<typeof setTimeout> | undefined;
 	let lobbySignature = '';
+	/** Powerup you're holding, and powerups in play, for the bar under the arena. */
+	let myPowerup: PowerupKind | '' = '';
+	let activeEffects: { id: number; name: string; who: string; color: string; seconds: number }[] = [];
+	let effectsSignature = '';
+
+	/** When each bubble first appeared (for its grow-in) and recent collect animations. */
+	const bubbleSeen = new Map<number, number>();
+	let pops: (DrawPop & { start: number })[] = [];
 
 	let snapshots: Snapshot[] = [];
 	let tuning: Tuning = DEFAULT_TUNING;
@@ -107,7 +121,8 @@
 				to: Array.from(s.to),
 				morphT: s.morphT,
 				ball: { x: s.ballX, y: s.ballY },
-				poses
+				poses,
+				bubbles: [...(s.bubbles ?? [])].map((b) => ({ id: b.id, kind: b.kind, x: b.x, y: b.y }))
 			});
 			if (snapshots.length > 30) snapshots = snapshots.slice(-30);
 		}
@@ -147,12 +162,38 @@
 			lobby = players;
 		}
 		if (amHost !== (s.host === me)) amHost = s.host === me;
+
+		const held = (s.players.get(me)?.powerup ?? '') as PowerupKind | '';
+		if (held !== myPowerup) myPowerup = held;
+		const effects = [...(s.effects ?? [])].map((e) => {
+			const owner = s.players.get(e.owner);
+			return {
+				id: e.id,
+				name: POWERUPS[e.kind]?.name ?? e.kind,
+				who: e.owner === me ? 'You' : (owner?.name ?? '?'),
+				color: playerColor(owner?.color ?? 0),
+				seconds: Math.ceil(e.remaining)
+			};
+		});
+		const sig = JSON.stringify(effects);
+		if (sig !== effectsSignature) {
+			effectsSignature = sig;
+			activeEffects = effects;
+		}
 	}
 
 	function onEvent(e: RoomEvent) {
 		const name = (id?: string) => (id && room?.state.players.get(id)?.name) || 'Someone';
 		if (e.type === 'goal') flash = { id: e.against, until: performance.now() + GOAL_FLASH_MS };
 		if (e.type === 'knockedOut') showToast(e.player === me ? 'You were knocked out' : `${name(e.player)} was knocked out`);
+		if (e.type === 'powerupCollected') {
+			const color = playerColor(room?.state.players.get(e.player)?.color ?? 0);
+			// Starts after the render delay, so it lines up with the ball reaching the bubble on screen.
+			const start = performance.now() + INTERP_DELAY_MS;
+			pops = [...pops, { x: e.x, y: e.y, radius: room?.state.bubbleRadius ?? 0.06, color, progress: 0, start }];
+			if (e.player === me) showToast(`You got ${POWERUPS[e.kind].name}! Press Space to use it`);
+		}
+		if (e.type === 'powerupUsed') showToast(`${e.player === me ? 'You' : name(e.player)} used ${POWERUPS[e.kind].name}`);
 	}
 
 	function showToast(text: string) {
@@ -191,7 +232,10 @@
 				to: b.to,
 				morphT: lerp(a.morphT, b.morphT, k),
 				ball: jumped ? b.ball : { x: lerp(a.ball.x, b.ball.x, k), y: lerp(a.ball.y, b.ball.y, k) },
-				poses
+				poses,
+				// Bubbles change only by appearing or disappearing; show the older snapshot's set so a
+				// bubble vanishes when the (delayed) ball actually reaches it.
+				bubbles: a.bubbles
 			};
 		}
 		return snapshots[snapshots.length - 1];
@@ -258,6 +302,25 @@
 		const ctx = prepareCanvas(canvas, size);
 		if (!ctx) return;
 		const state = room.state;
+
+		// Bubbles grow in when they first appear; collect rings expand and fade.
+		const live = new Set<number>();
+		const bubbles = snap.bubbles.map((b) => {
+			live.add(b.id);
+			if (!bubbleSeen.has(b.id)) bubbleSeen.set(b.id, now);
+			return {
+				x: b.x,
+				y: b.y,
+				radius: state.bubbleRadius || DEFAULT_POWERUP_CONFIG.bubbleRadius,
+				glyph: POWERUPS[b.kind]?.glyph ?? '?',
+				grow: (now - bubbleSeen.get(b.id)!) / BUBBLE_GROW_MS
+			};
+		});
+		for (const id of bubbleSeen.keys()) if (!live.has(id)) bubbleSeen.delete(id);
+		pops = pops.filter((p) => now - p.start < POP_MS);
+		const visiblePops = pops.filter((p) => now >= p.start);
+		for (const p of visiblePops) p.progress = (now - p.start) / POP_MS;
+
 		drawArena({
 			ctx,
 			camera,
@@ -270,13 +333,20 @@
 				if (!p) return '';
 				return `${p.name}${id === me ? ' (you)' : ''} ${'♥'.repeat(Math.min(p.lives, 9))}`;
 			},
-			flashing: (id) => !!flash && flash.id === id && now < flash.until
+			flashing: (id) => !!flash && flash.id === id && now < flash.until,
+			bubbles,
+			pops: visiblePops
 		});
 	}
 
 	// ─── Input & lobby actions ────────────────────────────────────────────────
 
 	function onKeyDown(e: KeyboardEvent) {
+		if (e.key === ' ' && phase === 'playing') {
+			e.preventDefault(); // don't scroll or click the focused button
+			if (!e.repeat) room?.send('usePowerup');
+			return;
+		}
 		const k = e.key.toLowerCase();
 		if (['w', 's', 'arrowup', 'arrowdown'].includes(k)) {
 			e.preventDefault();
@@ -402,6 +472,23 @@
 				</div>
 			{/if}
 		</div>
+		{#if phase === 'playing'}
+			<div class="powerbar">
+				<div class="held" class:ready={myPowerup}>
+					{#if myPowerup}
+						<span class="glyph">{POWERUPS[myPowerup].glyph}</span>
+						<strong>{POWERUPS[myPowerup].name}</strong> · press <kbd>Space</kbd>
+					{:else}
+						No powerup. Hit the ball through a bubble to get one.
+					{/if}
+				</div>
+				{#each activeEffects as e (e.id)}
+					<div class="effect" style="border-color: {e.color}">
+						{e.who}: {e.name} <span class="secs">{e.seconds}s</span>
+					</div>
+				{/each}
+			</div>
+		{/if}
 		<p class="hint">Your goal is on the left. Move with <kbd>↑</kbd>/<kbd>↓</kbd> or <kbd>W</kbd>/<kbd>S</kbd>.</p>
 	{/if}
 </main>
@@ -545,6 +632,49 @@
 		background: rgba(0, 0, 0, 0.6);
 		padding: 6px 12px;
 		border-radius: 4px;
+	}
+
+	.powerbar {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: center;
+		gap: 8px;
+		margin-top: 10px;
+	}
+
+	.held,
+	.effect {
+		padding: 6px 12px;
+		border-radius: 4px;
+		background: #1b1e24;
+		border: 1px solid #3a3f4b;
+	}
+
+	.held {
+		opacity: 0.6;
+	}
+
+	.held.ready {
+		opacity: 1;
+		border-color: var(--tertiary-color);
+		box-shadow: 0 0 10px rgba(195, 73, 252, 0.5);
+	}
+
+	.glyph {
+		display: inline-block;
+		width: 1.4em;
+		height: 1.4em;
+		line-height: 1.4em;
+		text-align: center;
+		border-radius: 50%;
+		border: 2px solid var(--tertiary-color);
+		margin-right: 6px;
+		font-weight: bold;
+	}
+
+	.secs {
+		opacity: 0.7;
+		font-variant-numeric: tabular-nums;
 	}
 
 	.hint,

@@ -13,7 +13,12 @@
  *  - `tuning`: every physics number (ball speed and size, paddle length and speed, bumper size…)
  *  - `players.get(id).paddle`: each paddle's length scale and depth (distance from its goal line)
  *  - `cornerScale`: per-corner bumper size by `cornerKey` (0 removes that bumper)
+ *    (paddle `lengthScale` and `cornerScale` are rebuilt from active powerup effects every tick,
+ *    so change them by adding an effect, not by writing them directly)
  *  - `obstacles`: extra colliders, e.g. lines drawn on the arena
+ *
+ * Powerups (powerups.ts) are built on those hooks: bubbles spawn, the ball collects them for
+ * whoever touched it last, and active effects are re-applied every tick.
  */
 import { aiOffset } from './ai';
 import {
@@ -32,6 +37,17 @@ import {
 import { easeInOutCubic, shapeAt, vertices, type Shape, type Side } from './geometry';
 import { defaultPose, goalEnds, paddleFor, paddleTravel, type GoalEnds, type Paddle, type PaddlePose } from './paddle';
 import { serve, stepBall, worldSides, type Ball, type Collider } from './physics';
+import {
+	applyEffects,
+	clearBubbles,
+	createPowerupState,
+	DEFAULT_POWERUP_CONFIG,
+	stepPowerups,
+	type HeldPowerup,
+	type PowerupConfig,
+	type PowerupKind,
+	type PowerupState
+} from './powerups';
 import { nextRandom, randomFn } from './rng';
 import { ballSpeedAt, DEFAULT_TUNING, type Tuning } from './tuning';
 
@@ -72,6 +88,8 @@ export interface PlayerState {
 	aim: number;
 	/** Goals let in. */
 	conceded: number;
+	/** Powerup waiting to be used. */
+	held?: HeldPowerup;
 }
 
 /** The arena changing shape: a player joining or being eliminated. */
@@ -110,6 +128,9 @@ export interface MatchState {
 	pendingOut: PlayerId[];
 	/** Set when the match is over; nothing moves after that. */
 	winner?: PlayerId;
+	powerupConfig: PowerupConfig;
+	/** Bubbles on the field and effects in play. */
+	powerups: PowerupState;
 }
 
 export type MatchEvent =
@@ -122,16 +143,21 @@ export type MatchEvent =
 	| { type: 'morphStart'; kind: 'add' | 'remove'; player: PlayerId }
 	| { type: 'morphEnd'; kind: 'add' | 'remove'; player: PlayerId }
 	| { type: 'knockedOut'; player: PlayerId }
-	| { type: 'matchOver'; winner: PlayerId };
+	| { type: 'matchOver'; winner: PlayerId }
+	| { type: 'bubbleSpawned'; id: number; kind: PowerupKind }
+	| { type: 'powerupCollected'; player: PlayerId; kind: PowerupKind; x: number; y: number }
+	| { type: 'powerupUsed'; player: PlayerId; kind: PowerupKind }
+	| { type: 'effectEnded'; kind: PowerupKind; owner: PlayerId };
 
 export interface CreateMatchOptions {
 	players: { id: PlayerId; ai?: boolean }[];
 	seed?: number;
 	config?: Partial<MatchConfig>;
 	tuning?: Partial<Tuning>;
+	powerups?: Partial<PowerupConfig>;
 }
 
-export function createMatch({ players, seed = 1, config, tuning }: CreateMatchOptions): MatchState {
+export function createMatch({ players, seed = 1, config, tuning, powerups }: CreateMatchOptions): MatchState {
 	const arena = createArena(players.map((p) => p.id));
 	const state: MatchState = {
 		config: { ...DEFAULT_MATCH_CONFIG, ...config },
@@ -146,8 +172,11 @@ export function createMatch({ players, seed = 1, config, tuning }: CreateMatchOp
 		serveIn: 0,
 		rallyTime: 0,
 		rng: seed >>> 0,
-		pendingOut: []
+		pendingOut: [],
+		powerupConfig: { ...DEFAULT_POWERUP_CONFIG, ...powerups },
+		powerups: { bubbles: [], effects: [], spawnIn: 0, nextId: 1 }
 	};
+	state.powerups = createPowerupState(state, state.powerupConfig);
 	state.serveIn = state.config.serveDelay;
 	for (const p of players) state.players.set(p.id, newPlayer(state, p.id, p.ai ?? false));
 	return state;
@@ -216,6 +245,8 @@ function startMorph(state: MatchState, change: ArenaChange<PlayerId>, kind: Morp
 	state.morph = { change, kind, player, elapsed: 0 };
 	state.shape = change.start;
 	endRally(state);
+	// Bubble spots are only valid for the old shape.
+	clearBubbles(state);
 	return [{ type: 'morphStart', kind, player }];
 }
 
@@ -238,11 +269,12 @@ export function tick(state: MatchState, dt: number): MatchEvent[] {
 	const events: MatchEvent[] = [];
 	const sides = worldSides(state.shape);
 	const kinds = state.arena.sides;
+	applyEffects(state);
 	movePaddles(state, sides, dt);
 
 	if (!state.ballLive) {
 		state.serveIn -= dt;
-		if (state.serveIn > 0) return events;
+		if (state.serveIn > 0) return [...events, ...stepPowerups(state, dt)];
 		const goals = kinds.flatMap((k, i) => (k.type === 'goal' ? [i] : []));
 		const target = goals[Math.floor(nextRandom(state) * goals.length)];
 		serve(state.ball, sides[target], ballSpeedAt(0, state.tuning), randomFn(state));
@@ -252,6 +284,7 @@ export function tick(state: MatchState, dt: number): MatchEvent[] {
 
 	// The speed-up clock only runs while the ball is in play.
 	state.rallyTime += dt;
+	const from = { x: state.ball.x, y: state.ball.y };
 	const result = stepBall(state.ball, dt, {
 		colliders: buildColliders(state, sides),
 		speed: ballSpeedAt(state.rallyTime, state.tuning),
@@ -273,6 +306,9 @@ export function tick(state: MatchState, dt: number): MatchEvent[] {
 			events.push({ type: 'obstacleHit', id: tag.id });
 		}
 	}
+
+	// Powerups see the ball's path this tick before any goal resets it to the middle.
+	events.push(...stepPowerups(state, dt, from));
 
 	if (result.goal?.type === 'goal') {
 		const against = playerAt(kinds, result.goal.side)!;

@@ -56,6 +56,24 @@ export class Camera {
 	}
 }
 
+/** A powerup bubble to draw. `grow` (0..1) animates it popping into existence. */
+export interface DrawBubble {
+	x: number;
+	y: number;
+	radius: number;
+	glyph: string;
+	grow: number;
+}
+
+/** An expanding ring where a bubble was just collected. `progress` runs 0..1. */
+export interface DrawPop {
+	x: number;
+	y: number;
+	radius: number;
+	color: string;
+	progress: number;
+}
+
 export interface DrawOptions<P> {
 	ctx: CanvasRenderingContext2D;
 	camera: Camera;
@@ -67,6 +85,8 @@ export interface DrawOptions<P> {
 	label: (id: P) => string;
 	/** Goal currently flashing white (just scored on). */
 	flashing?: (id: P) => boolean;
+	bubbles?: DrawBubble[];
+	pops?: DrawPop[];
 }
 
 /** Clear the canvas and draw the arena, paddles, bumpers and ball. */
@@ -110,6 +130,35 @@ export function drawArena<P>(opts: DrawOptions<P>) {
 		ctx.strokeStyle = WALL_COLOR;
 		ctx.stroke();
 	});
+
+	// Powerup bubbles: translucent, with the powerup's symbol (kept upright whatever the rotation)
+	for (const bubble of opts.bubbles ?? []) {
+		const c = camera.toScreen(bubble);
+		const r = bubble.radius * px * easeOutBack(bubble.grow);
+		if (r <= 0.5) continue;
+		ctx.beginPath();
+		ctx.arc(c.x, c.y, r, 0, Math.PI * 2);
+		ctx.fillStyle = 'rgba(195, 73, 252, 0.25)';
+		ctx.fill();
+		ctx.lineWidth = 2 * k;
+		ctx.strokeStyle = 'rgba(195, 73, 252, 0.9)';
+		ctx.stroke();
+		ctx.fillStyle = '#ffffff';
+		ctx.font = `bold ${Math.round(r * 1.1)}px Arial, sans-serif`;
+		ctx.textAlign = 'center';
+		ctx.textBaseline = 'middle';
+		ctx.fillText(bubble.glyph, c.x, c.y + r * 0.05);
+	}
+	for (const pop of opts.pops ?? []) {
+		const c = camera.toScreen(pop);
+		ctx.globalAlpha = 1 - pop.progress;
+		ctx.beginPath();
+		ctx.arc(c.x, c.y, pop.radius * px * (1 + pop.progress * 1.5), 0, Math.PI * 2);
+		ctx.lineWidth = 3 * k;
+		ctx.strokeStyle = pop.color;
+		ctx.stroke();
+		ctx.globalAlpha = 1;
+	}
 
 	// Ball
 	const b = camera.toScreen(ball);
@@ -165,6 +214,13 @@ function drawSide<P>(
 	ctx.textAlign = 'center';
 	ctx.textBaseline = 'middle';
 	ctx.fillText(opts.label(id), at.x, at.y);
+}
+
+/** Overshoots slightly before settling: a little "pop" when a bubble appears. */
+function easeOutBack(t: number): number {
+	const c = 1.70158;
+	const x = Math.max(0, Math.min(1, t)) - 1;
+	return 1 + (c + 1) * x * x * x + c * x * x;
 }
 
 function sameLook<P>(a: SideKind<P>, b: SideKind<P>) {

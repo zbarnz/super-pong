@@ -9,12 +9,13 @@ import {
 	matchSnapshot,
 	setInput,
 	tick,
+	usePowerup,
 	type LaneInput,
 	type MatchEvent,
 	type MatchState,
 	type SideKind
 } from '@superpong/engine';
-import { GameState, Player } from './GameState.ts';
+import { Bubble, Effect, GameState, Player } from './GameState.ts';
 
 const MAX_PLAYERS = 12;
 /** Goals a player can let in before being knocked out. The engine supports any number. */
@@ -34,7 +35,7 @@ interface JoinOptions {
 }
 
 /** Events worth telling clients about right away (the rest show up in the state). */
-type BroadcastEvent = Extract<MatchEvent, { type: 'goal' | 'knockedOut' | 'matchOver' }>;
+const BROADCAST = new Set<MatchEvent['type']>(['goal', 'knockedOut', 'matchOver', 'powerupCollected', 'powerupUsed', 'effectEnded']);
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; // no I/O, which look like 1/0
 
@@ -67,6 +68,9 @@ export class ArenaRoom extends Room<{ state: GameState }> {
 
 		this.onMessage('input', (client, dir: unknown) => {
 			if (this.match && (dir === -1 || dir === 0 || dir === 1)) setInput(this.match, client.sessionId, dir as LaneInput);
+		});
+		this.onMessage('usePowerup', (client) => {
+			if (this.match && this.state.phase === 'playing') this.handleEvents(usePowerup(this.match, client.sessionId));
 		});
 		this.onMessage('start', (client) => {
 			if (this.isHost(client) && this.state.phase !== 'playing') this.startMatch();
@@ -131,6 +135,7 @@ export class ArenaRoom extends Room<{ state: GameState }> {
 		player.connected = true;
 		player.inMatch = false;
 		player.lives = LIVES;
+		player.powerup = '';
 		player.offset = 0;
 		player.lengthScale = 1;
 		player.depth = 0;
@@ -176,6 +181,7 @@ export class ArenaRoom extends Room<{ state: GameState }> {
 		});
 		this.match.serveIn = START_COUNTDOWN;
 		this.state.tuning = JSON.stringify(this.match.tuning);
+		this.state.bubbleRadius = this.match.powerupConfig.bubbleRadius;
 		this.state.winner = '';
 		this.state.phase = 'playing';
 		for (const p of this.state.players.values()) p.inMatch = true;
@@ -191,9 +197,7 @@ export class ArenaRoom extends Room<{ state: GameState }> {
 
 	private handleEvents(events: MatchEvent[]) {
 		for (const e of events) {
-			if (e.type === 'goal' || e.type === 'knockedOut' || e.type === 'matchOver') {
-				this.broadcast('event', e satisfies BroadcastEvent);
-			}
+			if (BROADCAST.has(e.type)) this.broadcast('event', e);
 			if (e.type === 'matchOver') {
 				this.state.phase = 'finished';
 				this.state.winner = String(e.winner);
@@ -219,6 +223,20 @@ export class ArenaRoom extends Room<{ state: GameState }> {
 		s.serveIn = match.ballLive ? 0 : Math.max(0, match.serveIn);
 		s.rallyTime = match.rallyTime;
 		for (const [key, scale] of match.cornerScale) if (s.cornerScale.get(key) !== scale) s.cornerScale.set(key, scale);
+		for (const key of [...s.cornerScale.keys()]) if (!match.cornerScale.has(key)) s.cornerScale.delete(key);
+
+		syncList(s.bubbles, match.powerups.bubbles, () => new Bubble(), (out, b) => {
+			out.id = b.id;
+			out.kind = b.kind;
+			out.x = b.x;
+			out.y = b.y;
+		});
+		syncList(s.effects, match.powerups.effects, () => new Effect(), (out, e) => {
+			out.id = e.id;
+			out.kind = e.kind;
+			out.owner = String(e.owner);
+			out.remaining = Math.max(0, e.duration - e.elapsed);
+		});
 
 		const sides = match.morph ? match.morph.change.to : match.arena.sides;
 		for (const [id, p] of s.players) {
@@ -226,14 +244,39 @@ export class ArenaRoom extends Room<{ state: GameState }> {
 			p.inMatch = goalIndex(sides, id) >= 0 || goalIndex(match.arena.sides, id) >= 0;
 			if (!mp) {
 				p.lives = 0; // knocked out
+				p.powerup = '';
 				continue;
 			}
+			p.powerup = mp.held?.kind ?? '';
 			p.lives = Math.min(255, livesLeft(match, id));
 			p.offset = mp.paddle.offset;
 			p.lengthScale = mp.paddle.lengthScale;
 			p.depth = mp.paddle.depth;
 		}
 	}
+}
+
+/**
+ * Make a synced list of schema objects match `items` (matched by `id`): add new ones, drop gone
+ * ones, update the rest in place so only changed fields go over the wire.
+ */
+function syncList<S extends { id: number }, T extends { id: number }>(
+	list: ArraySchema<S>,
+	items: T[],
+	create: () => S,
+	write: (out: S, item: T) => void
+) {
+	const sameIds = list.length === items.length && items.every((item, i) => list.at(i)?.id === item.id);
+	if (!sameIds) {
+		list.clear();
+		for (const item of items) {
+			const out = create();
+			write(out, item);
+			list.push(out);
+		}
+		return;
+	}
+	items.forEach((item, i) => write(list.at(i)!, item));
 }
 
 /** Make a synced array equal `values`, touching only what changed. */

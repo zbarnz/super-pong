@@ -18,6 +18,11 @@ only send paddle input. They smooth everything between snapshots, and move their
 feels responsive. Every player has 1 life by default (`LIVES` in `ArenaRoom.ts`): concede and your goal collapses. The last
 player standing wins.
 
+**Powerups** float in bubbles in the open middle of the arena (never in a player's zone or right in front of a
+paddle). Send the ball through one and it goes to whoever touched the ball last; press **Space** to use it.
+Each player holds one at a time. Powerups live in `engine/src/powerups.ts`; adding one is an entry in
+`POWERUPS` plus its effect in `applyEffects`. Ideas still to build are in `powerup_ideas.md`.
+
 ## Running locally
 
 Requires Node 22 (`nvm use`) and Docker (for Postgres).

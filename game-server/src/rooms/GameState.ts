@@ -12,6 +12,8 @@ export const Player = schema(
 		inMatch: t.boolean(),
 		/** Goals they can still let in before being knocked out. */
 		lives: t.uint8(),
+		/** Powerup they're holding ('' = none); see engine PowerupKind. */
+		powerup: t.string(),
 		/** Paddle pose (see engine PaddlePose). */
 		offset: t.float32(),
 		lengthScale: t.float32(),
@@ -20,6 +22,31 @@ export const Player = schema(
 	'Player'
 );
 export type Player = SchemaType<typeof Player>;
+
+/** A powerup bubble waiting in the arena. */
+export const Bubble = schema(
+	{
+		id: t.uint32(),
+		kind: t.string(),
+		x: t.float32(),
+		y: t.float32()
+	},
+	'Bubble'
+);
+export type Bubble = SchemaType<typeof Bubble>;
+
+/** A powerup someone has used, still in effect. */
+export const Effect = schema(
+	{
+		id: t.uint32(),
+		kind: t.string(),
+		owner: t.string(),
+		/** Seconds left. */
+		remaining: t.float32()
+	},
+	'Effect'
+);
+export type Effect = SchemaType<typeof Effect>;
 
 /**
  * Lobby info plus a compact snapshot of the running match. Clients rebuild the arena from the
@@ -53,7 +80,10 @@ export const GameState = schema(
 		/** Bumper size multipliers by corner key (missing = 1). */
 		cornerScale: t.map('float32'),
 		/** The match's Tuning as JSON; it rarely changes, and only between ticks. */
-		tuning: t.string()
+		tuning: t.string(),
+		bubbles: t.array(Bubble),
+		bubbleRadius: t.float32(),
+		effects: t.array(Effect)
 	},
 	'GameState'
 );

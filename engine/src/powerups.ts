@@ -1,0 +1,263 @@
+/**
+ * Powerups: bubbles that spawn in the open middle of the arena. The ball collects one by passing
+ * through it, and the player who last touched the ball gets it. Players hold one at a time and
+ * use it when they like (bots use theirs after a moment).
+ *
+ * Effects never mutate the game permanently. Each tick, `applyEffects` rebuilds every effect-driven
+ * value (paddle lengths, bumper sizes) from scratch from the list of active effects, so effects
+ * stack, fade in and out, and expire without any undo logic.
+ *
+ * Adding a powerup:
+ *   1. add its kind to `PowerupKind` and an entry to `POWERUPS`
+ *   2. describe what it does in `applyEffects` (or as a one-off in `usePowerup`)
+ */
+import { cornerKey, hasBumper } from './arena';
+import type { MatchEvent, MatchState, PlayerId } from './match';
+import { worldSides } from './physics';
+import { nextRandom } from './rng';
+
+export type PowerupKind = 'shrinkOpponents' | 'removeBarriers';
+
+export interface PowerupInfo {
+	name: string;
+	/** One character to draw inside the bubble. */
+	glyph: string;
+	/** Seconds the effect lasts once used. */
+	duration: number;
+}
+
+export const POWERUPS: Readonly<Record<PowerupKind, PowerupInfo>> = Object.freeze({
+	shrinkOpponents: { name: 'Shrink Opponents', glyph: '−', duration: 10 },
+	removeBarriers: { name: 'Remove Barriers', glyph: '○', duration: 10 }
+});
+
+export const POWERUP_KINDS = Object.keys(POWERUPS) as PowerupKind[];
+
+/** How strongly effects change things at full strength. */
+const SHRUNK_LENGTH = 0.55;
+/** Seconds an effect takes to fade in and out. */
+const EFFECT_FADE = 0.3;
+
+export interface PowerupConfig {
+	enabled: boolean;
+	/** Which powerups can spawn. */
+	kinds: PowerupKind[];
+	maxBubbles: number;
+	/** Seconds between spawns, picked at random in this range. */
+	spawnEvery: [number, number];
+	/** Seconds an uncollected bubble lasts. */
+	bubbleLifetime: number;
+	bubbleRadius: number;
+	/** Extra empty space in front of each paddle where bubbles can't spawn. */
+	paddleClearance: number;
+	/** Bots use what they pick up after this many seconds (random in range). */
+	botUseDelay: [number, number];
+}
+
+export const DEFAULT_POWERUP_CONFIG: Readonly<PowerupConfig> = Object.freeze({
+	enabled: true,
+	kinds: POWERUP_KINDS,
+	maxBubbles: 2,
+	spawnEvery: [5, 9] as [number, number],
+	bubbleLifetime: 25,
+	bubbleRadius: 0.06,
+	paddleClearance: 0.12,
+	botUseDelay: [1, 3] as [number, number]
+});
+
+export interface Bubble {
+	id: number;
+	kind: PowerupKind;
+	x: number;
+	y: number;
+	/** Seconds since it spawned. */
+	age: number;
+}
+
+/** A powerup someone is holding. */
+export interface HeldPowerup {
+	kind: PowerupKind;
+	/** For bots: use it once held this long. */
+	useAfter?: number;
+	heldFor: number;
+}
+
+export interface ActiveEffect {
+	id: number;
+	kind: PowerupKind;
+	owner: PlayerId;
+	elapsed: number;
+	duration: number;
+}
+
+export interface PowerupState {
+	bubbles: Bubble[];
+	effects: ActiveEffect[];
+	/** Seconds until the next bubble spawns. */
+	spawnIn: number;
+	/** Next id for bubbles and effects. */
+	nextId: number;
+}
+
+export function createPowerupState(state: Pick<MatchState, 'rng'>, config: PowerupConfig): PowerupState {
+	return { bubbles: [], effects: [], spawnIn: between(state, config.spawnEvery), nextId: 1 };
+}
+
+function between(state: Pick<MatchState, 'rng'>, [min, max]: [number, number]): number {
+	return min + nextRandom(state) * (max - min);
+}
+
+// ─── Spawning ────────────────────────────────────────────────────────────────
+
+/**
+ * Whether a bubble centered at `p` is allowed: clear of every player's zone (goal line, paddle,
+ * and `paddleClearance` in front of it), clear of walls, and not overlapping the ball or another
+ * bubble. The allowed area is the arena shrunk inward, so it adapts to any shape.
+ */
+export function canSpawnAt(state: MatchState, p: { x: number; y: number }): boolean {
+	const cfg = state.powerupConfig;
+	const r = cfg.bubbleRadius;
+	const goalMargin = state.tuning.paddleInset + state.tuning.paddleRadius + cfg.paddleClearance + r;
+	const wallMargin = r + state.tuning.ballRadius;
+	const sides = worldSides(state.shape);
+	for (let i = 0; i < sides.length; i++) {
+		const kind = state.arena.sides[i];
+		if (kind.type === 'none') continue;
+		const s = sides[i];
+		const d = (p.x - s.a.x) * s.normal.x + (p.y - s.a.y) * s.normal.y;
+		if (d < (kind.type === 'goal' ? goalMargin : wallMargin)) return false;
+	}
+	if (Math.hypot(p.x - state.ball.x, p.y - state.ball.y) < r + 0.15) return false;
+	return state.powerups.bubbles.every((b) => Math.hypot(p.x - b.x, p.y - b.y) > 2 * r + 0.05);
+}
+
+/** Try to place a new bubble at a random allowed spot. Returns it, or undefined if no room. */
+export function spawnBubble(state: MatchState): Bubble | undefined {
+	const cfg = state.powerupConfig;
+	if (!cfg.kinds.length) return undefined;
+	for (let attempt = 0; attempt < 40; attempt++) {
+		// Uniform over the unit disc; the shape check does the rest.
+		const angle = nextRandom(state) * Math.PI * 2;
+		const dist = Math.sqrt(nextRandom(state));
+		const p = { x: Math.cos(angle) * dist, y: Math.sin(angle) * dist };
+		if (!canSpawnAt(state, p)) continue;
+		const kind = cfg.kinds[Math.floor(nextRandom(state) * cfg.kinds.length)];
+		const bubble: Bubble = { id: state.powerups.nextId++, kind, x: p.x, y: p.y, age: 0 };
+		state.powerups.bubbles.push(bubble);
+		return bubble;
+	}
+	return undefined;
+}
+
+// ─── Per-tick update ─────────────────────────────────────────────────────────
+
+/**
+ * Advance powerups by `dt`: tick effects, age and expire bubbles, spawn new ones, and let bots
+ * use what they're holding. With `from` (the ball is in play), also collect any bubble the ball
+ * passed through on its way from `from` to where it is now.
+ */
+export function stepPowerups(state: MatchState, dt: number, from?: { x: number; y: number }): MatchEvent[] {
+	const cfg = state.powerupConfig;
+	const pu = state.powerups;
+	const events: MatchEvent[] = [];
+	if (!cfg.enabled) return events;
+
+	// Effects
+	for (const e of pu.effects) e.elapsed += dt;
+	for (const e of pu.effects.filter((e) => e.elapsed >= e.duration)) {
+		events.push({ type: 'effectEnded', kind: e.kind, owner: e.owner });
+	}
+	pu.effects = pu.effects.filter((e) => e.elapsed < e.duration);
+
+	// Bubbles: age out, then spawn
+	for (const b of pu.bubbles) b.age += dt;
+	pu.bubbles = pu.bubbles.filter((b) => b.age < cfg.bubbleLifetime);
+	pu.spawnIn -= dt;
+	if (pu.spawnIn <= 0) {
+		pu.spawnIn = between(state, cfg.spawnEvery);
+		if (pu.bubbles.length < cfg.maxBubbles) {
+			const b = spawnBubble(state);
+			if (b) events.push({ type: 'bubbleSpawned', id: b.id, kind: b.kind });
+		}
+	}
+
+	// Collection: did the ball's path this tick pass through a bubble?
+	const toucher = state.lastTouch;
+	const collector = toucher === undefined ? undefined : state.players.get(toucher);
+	if (from && collector && !collector.held) {
+		const reach = cfg.bubbleRadius + state.tuning.ballRadius;
+		const hit = pu.bubbles.find((b) => distanceToSegment(b, from, state.ball) <= reach);
+		if (hit) {
+			pu.bubbles = pu.bubbles.filter((b) => b !== hit);
+			collector.held = {
+				kind: hit.kind,
+				heldFor: 0,
+				useAfter: collector.ai ? between(state, cfg.botUseDelay) : undefined
+			};
+			events.push({ type: 'powerupCollected', player: collector.id, kind: hit.kind, x: hit.x, y: hit.y });
+		}
+	}
+
+	// Bots use theirs after a moment
+	for (const p of state.players.values()) {
+		if (!p.held) continue;
+		p.held.heldFor += dt;
+		if (p.ai && p.held.useAfter !== undefined && p.held.heldFor >= p.held.useAfter) events.push(...usePowerup(state, p.id));
+	}
+	return events;
+}
+
+/** Use the powerup `id` is holding, if any. */
+export function usePowerup(state: MatchState, id: PlayerId): MatchEvent[] {
+	const player = state.players.get(id);
+	if (!player?.held || state.winner !== undefined) return [];
+	const kind = player.held.kind;
+	player.held = undefined;
+	state.powerups.effects.push({ id: state.powerups.nextId++, kind, owner: id, elapsed: 0, duration: POWERUPS[kind].duration });
+	applyEffects(state);
+	return [{ type: 'powerupUsed', player: id, kind }];
+}
+
+/** How strongly an effect applies right now: fades in when used and out before it ends (0..1). */
+export function effectStrength(e: ActiveEffect): number {
+	return Math.max(0, Math.min(1, e.elapsed / EFFECT_FADE, (e.duration - e.elapsed) / EFFECT_FADE));
+}
+
+/**
+ * Rebuild everything effects control from scratch: paddle lengths and bumper sizes go back to
+ * normal, then every active effect is layered on top.
+ */
+export function applyEffects(state: MatchState): void {
+	for (const p of state.players.values()) p.paddle.lengthScale = 1;
+	state.cornerScale.clear();
+
+	for (const e of state.powerups.effects) {
+		const k = effectStrength(e);
+		if (e.kind === 'shrinkOpponents') {
+			for (const p of state.players.values()) {
+				if (p.id !== e.owner) p.paddle.lengthScale *= 1 - (1 - SHRUNK_LENGTH) * k;
+			}
+		} else if (e.kind === 'removeBarriers') {
+			// Every bumper except the two beside the owner's own goal.
+			const kinds = state.arena.sides;
+			kinds.forEach((_, v) => {
+				const key = cornerKey(kinds, v);
+				if (!key || !hasBumper(kinds, v) || key.split('|').includes(String(e.owner))) return;
+				state.cornerScale.set(key, Math.min(state.cornerScale.get(key) ?? 1, 1 - k));
+			});
+		}
+	}
+}
+
+/** Drop all bubbles (e.g. when the arena changes shape and old spots may no longer be valid). */
+export function clearBubbles(state: MatchState): void {
+	state.powerups.bubbles = [];
+}
+
+function distanceToSegment(p: { x: number; y: number }, a: { x: number; y: number }, b: { x: number; y: number }) {
+	const dx = b.x - a.x;
+	const dy = b.y - a.y;
+	const len2 = dx * dx + dy * dy;
+	const k = len2 > 0 ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2)) : 0;
+	return Math.hypot(p.x - (a.x + k * dx), p.y - (a.y + k * dy));
+}

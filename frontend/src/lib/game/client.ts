@@ -1,5 +1,6 @@
 import { Client, type Room } from '@colyseus/sdk';
 import { env } from '$env/dynamic/public';
+import type { PowerupKind } from '@superpong/engine';
 
 /**
  * The server's GameState as seen by the client (decoded by schema reflection, so collections are
@@ -12,6 +13,8 @@ export interface RoomPlayer {
 	connected: boolean;
 	inMatch: boolean;
 	lives: number;
+	/** Powerup they're holding ('' = none). */
+	powerup: string;
 	offset: number;
 	lengthScale: number;
 	depth: number;
@@ -36,13 +39,33 @@ export interface ArenaRoomState {
 	rallyTime: number;
 	cornerScale: Map<string, number>;
 	tuning: string;
+	bubbles: ArrayLike<RoomBubble> & Iterable<RoomBubble>;
+	bubbleRadius: number;
+	effects: ArrayLike<RoomEffect> & Iterable<RoomEffect>;
+}
+
+export interface RoomBubble {
+	id: number;
+	kind: PowerupKind;
+	x: number;
+	y: number;
+}
+
+export interface RoomEffect {
+	id: number;
+	kind: PowerupKind;
+	owner: string;
+	remaining: number;
 }
 
 /** Events the server broadcasts as they happen (see ArenaRoom.handleEvents). */
 export type RoomEvent =
 	| { type: 'goal'; against: string; lastTouch?: string }
 	| { type: 'knockedOut'; player: string }
-	| { type: 'matchOver'; winner: string };
+	| { type: 'matchOver'; winner: string }
+	| { type: 'powerupCollected'; player: string; kind: PowerupKind; x: number; y: number }
+	| { type: 'powerupUsed'; player: string; kind: PowerupKind }
+	| { type: 'effectEnded'; kind: PowerupKind; owner: string };
 
 export type ArenaRoom = Room<any, ArenaRoomState>;
 
