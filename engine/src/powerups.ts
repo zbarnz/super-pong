@@ -81,7 +81,7 @@ export interface PowerupConfig {
 export const DEFAULT_POWERUP_CONFIG: Readonly<PowerupConfig> = Object.freeze({
 	enabled: true,
 	kinds: POWERUP_KINDS,
-	spawnEvery: [5, 9] as [number, number],
+	spawnEvery: [4, 7] as [number, number],
 	bubbleLifetime: 25,
 	bubbleRadius: 0.06,
 	paddleClearance: 0.12,
@@ -191,17 +191,34 @@ export function pickWeighted(kinds: PowerupKind[], r: number): PowerupKind {
 	return kinds[kinds.length - 1];
 }
 
+/**
+ * The powerups that can spawn right now: the ones switched on, minus any that would be useless.
+ *  - Remove Barriers: not when there are no bumpers (the 2-player court).
+ *  - Extra Ball: not once the balls in play plus gold bubbles already waiting reach the ball limit.
+ */
+export function spawnableKinds(state: MatchState): PowerupKind[] {
+	const bumpers = state.arena.sides.some((_, v) => hasBumper(state.arena.sides, v));
+	const goldWaiting = state.powerups.bubbles.filter((b) => b.kind === 'extraBall').length;
+	const ballsFull = 1 + state.extraBalls.length + goldWaiting >= MAX_BALLS;
+	return state.powerupConfig.kinds.filter((k) => {
+		if (k === 'removeBarriers') return bumpers;
+		if (k === 'extraBall') return !ballsFull;
+		return true;
+	});
+}
+
 /** Try to place a new bubble at a random allowed spot. Returns it, or undefined if no room. */
 export function spawnBubble(state: MatchState): Bubble | undefined {
 	const cfg = state.powerupConfig;
-	if (!cfg.kinds.length) return undefined;
+	const kinds = spawnableKinds(state);
+	if (!kinds.length) return undefined;
 	for (let attempt = 0; attempt < 40; attempt++) {
 		// Uniform over the unit disc; the shape check does the rest.
 		const angle = nextRandom(state) * Math.PI * 2;
 		const dist = Math.sqrt(nextRandom(state));
 		const p = { x: Math.cos(angle) * dist, y: Math.sin(angle) * dist };
 		if (!canSpawnAt(state, p)) continue;
-		const kind = pickWeighted(cfg.kinds, nextRandom(state));
+		const kind = pickWeighted(kinds, nextRandom(state));
 		const bubble: Bubble = { id: state.powerups.nextId++, kind, x: p.x, y: p.y, age: 0 };
 		state.powerups.bubbles.push(bubble);
 		return bubble;

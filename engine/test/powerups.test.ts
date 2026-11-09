@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
 	bubbleLimit,
+	POWERUP_KINDS,
+	spawnableKinds,
 	canSpawnAt,
 	createMatch,
 	eliminate,
@@ -122,6 +124,40 @@ describe('how many bubbles at once', () => {
 
 	it('a fixed number in the config overrides it', () => {
 		expect(bubbleLimit(aiMatch(12, 1, { powerups: { maxBubbles: 1 } }))).toBe(1);
+	});
+});
+
+describe('which powerups can spawn', () => {
+	it('everything switched on, normally', () => {
+		expect(spawnableKinds(aiMatch(4)).sort()).toEqual([...POWERUP_KINDS].sort());
+	});
+
+	it('no Remove Barriers on the 2-player court (it has no bumpers)', () => {
+		const state = aiMatch(2);
+		expect(spawnableKinds(state)).not.toContain('removeBarriers');
+		for (let i = 0; i < 200; i++) {
+			state.powerups.bubbles = [];
+			expect(spawnBubble(state)?.kind).not.toBe('removeBarriers');
+		}
+	});
+
+	it('no gold Extra Ball once the balls in play plus gold bubbles waiting reach the limit', () => {
+		const state = aiMatch(4);
+		state.extraBalls.push(
+			{ id: 90, x: 0, y: 0, vx: 1, vy: 0 },
+			{ id: 91, x: 0, y: 0, vx: -1, vy: 0 }
+		);
+		expect(spawnableKinds(state)).toContain('extraBall'); // 3 balls: room for one more
+		state.powerups.bubbles.push({ id: 92, kind: 'extraBall', x: 0.3, y: 0, age: 0 });
+		expect(spawnableKinds(state)).not.toContain('extraBall'); // that one's already waiting
+		state.powerups.bubbles = [];
+		state.extraBalls.push({ id: 93, x: 0, y: 0, vx: 0, vy: 1 });
+		expect(spawnableKinds(state)).not.toContain('extraBall'); // 4 balls in play
+	});
+
+	it('nothing spawns if nothing useful is left', () => {
+		const state = aiMatch(2, 1, { powerups: { kinds: ['removeBarriers'] } });
+		expect(spawnBubble(state)).toBeUndefined();
 	});
 });
 
