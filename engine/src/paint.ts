@@ -6,14 +6,16 @@
  * painted. Paint outside the area doesn't appear: the pen lifts and a new stroke starts when it
  * comes back in. Paint fades away `PAINT.lifetime` seconds after it's laid down.
  *
- * Bots paint a shield in front of their own goal, across where the ball is heading, one stroke at
- * a time so you can watch it appear.
+ * Bots pick a style each time (`BotPaintStyle`): a shield in front of their goal, a round block in
+ * the ball's path, a smiley face in the middle, or a scribble. They draw it progressively, stroke
+ * by stroke, so you can watch it appear.
  */
 import type { MatchEvent, MatchState, PlayerId } from './match';
 import { alongOf, depthOf } from './paddle';
 import type { CapsuleCollider } from './physics';
 import type { Point } from './geometry';
 import { worldSides } from './physics';
+import { nextRandom } from './rng';
 import { inPowerupArea } from './zone';
 
 export const PAINT = Object.freeze({
@@ -28,7 +30,12 @@ export const PAINT = Object.freeze({
 	/** Seconds over which it fades out at the end (it still blocks until it's gone). */
 	fade: 1,
 	/** How fast bots move their pen (world units per second). */
-	botPenSpeed: 1.2
+	botPenSpeed: 1.2,
+	/**
+	 * A bot that picked Block waits for the ball's path to cross the open middle; with this many
+	 * seconds of painting time left it gives up and paints something else instead.
+	 */
+	botBlockPatience: 3
 });
 
 export interface PaintSegment {
@@ -46,8 +53,25 @@ export interface PaintProgress {
 	ink: number;
 	/** Where the pen is, if it's down. */
 	pen?: Point;
-	/** Bots: the shield they're drawing, in their own goal's frame. */
-	plan?: { fromAlong: number; toAlong: number; depth: number; drawn: number };
+	/** Bots: which style to paint (picked at random if not set). */
+	style?: BotPaintStyle;
+	/** Bots: what they're drawing (see `BotPaintPlan`). */
+	plan?: BotPaintPlan;
+}
+
+export type BotPaintStyle = 'shield' | 'block' | 'smiley' | 'scribble';
+export const BOT_PAINT_STYLES: readonly BotPaintStyle[] = ['shield', 'block', 'smiley', 'scribble'];
+
+/**
+ * A bot's drawing: strokes of points in the arena's own frame (world coordinates with the arena's
+ * rotation taken out), so a drawing keeps its shape if the arena spins mid-stroke.
+ */
+export interface BotPaintPlan {
+	style: BotPaintStyle;
+	strokes: Point[][];
+	/** Which stroke the pen is on, and how far along it. */
+	stroke: number;
+	drawn: number;
 }
 
 function activePaint(state: MatchState, id: PlayerId) {
@@ -124,51 +148,208 @@ export function stepPaint(state: MatchState, dt: number): MatchEvent[] {
 	for (const effect of state.powerups.effects) {
 		if (effect.kind !== 'paint' || !effect.paint) continue;
 		const player = state.players.get(effect.owner);
-		if (player?.ai) events.push(...botPaint(state, effect.owner, effect.paint, dt));
+		const timeLeft = effect.duration - effect.elapsed;
+		if (player?.ai) events.push(...botPaint(state, effect.owner, effect.paint, dt, timeLeft));
 	}
 	return events;
 }
 
+/** The arena's rotation, so drawings can be planned in its own frame. */
+function arenaTurn(state: MatchState) {
+	const a = state.shape.offset;
+	return { c: Math.cos(a), s: Math.sin(a) };
+}
+
+function toLocal(state: MatchState, p: Point): Point {
+	const { c, s } = arenaTurn(state);
+	return { x: p.x * c + p.y * s, y: -p.x * s + p.y * c };
+}
+
+function toWorld(state: MatchState, p: Point): Point {
+	const { c, s } = arenaTurn(state);
+	return { x: p.x * c - p.y * s, y: p.x * s + p.y * c };
+}
+
+/** Bot painting: plan a drawing, then move the pen along it a little each tick. */
+function botPaint(state: MatchState, id: PlayerId, progress: PaintProgress, dt: number, timeLeft: number): MatchEvent[] {
+	if (progress.ink <= 0) return [];
+	if (!progress.plan) {
+		progress.style ??= BOT_PAINT_STYLES[Math.floor(nextRandom(state) * BOT_PAINT_STYLES.length)];
+		// A block needs the ball to be heading through the open middle; wait for that (for a while).
+		const waitForBlock = progress.style === 'block' && timeLeft > PAINT.botBlockPatience;
+		progress.plan = planDrawing(state, id, progress.style, progress.ink, waitForBlock);
+		if (!progress.plan) return [];
+	}
+	const plan = progress.plan;
+	const stroke = plan.strokes[plan.stroke];
+	if (!stroke) return [];
+
+	plan.drawn += PAINT.botPenSpeed * dt;
+	const length = polylineLength(stroke);
+	if (plan.drawn >= length) {
+		// Finish this stroke, lift the pen, move on to the next one.
+		const events = paint(state, id, toWorld(state, stroke[stroke.length - 1]));
+		paint(state, id, null);
+		plan.stroke++;
+		plan.drawn = 0;
+		const next = plan.strokes[plan.stroke];
+		if (next) paint(state, id, toWorld(state, next[0])); // pen down at the next start
+		return events;
+	}
+	return paint(state, id, toWorld(state, pointAlong(stroke, plan.drawn)));
+}
+
 /**
- * Bot painting: a straight shield parallel to its own goal, just inside the powerup area, centered
- * where the ball is heading (or where it is), as long as the ink allows. Drawn progressively.
+ * Plan a drawing in `style`, falling back to something that fits if it can't (or returning
+ * undefined to try again next tick, with `wait`).
  */
-function botPaint(state: MatchState, id: PlayerId, progress: PaintProgress, dt: number): MatchEvent[] {
-	const kinds = state.arena.sides;
-	const mine = kinds.findIndex((k) => k.type === 'goal' && k.player === id);
-	if (mine < 0 || progress.ink <= 0) return [];
+function planDrawing(state: MatchState, id: PlayerId, style: BotPaintStyle, ink: number, wait = false): BotPaintPlan | undefined {
+	const plans: Record<BotPaintStyle, () => Point[][] | undefined> = {
+		shield: () => planShield(state, id, ink),
+		block: () => planBlock(state, ink),
+		smiley: () => planSmiley(state, ink),
+		scribble: () => planScribble(state, ink)
+	};
+	// If the chosen style doesn't fit right now, fall back (and record what's actually drawn).
+	let used = style;
+	let strokes = plans[style]();
+	if (!strokes && wait) return undefined;
+	for (const fallback of ['shield', 'scribble'] as const) {
+		if (strokes) break;
+		used = fallback;
+		strokes = plans[fallback]();
+	}
+	return { style: used, strokes: (strokes ?? []).map((st) => st.map((p) => toLocal(state, p))), stroke: 0, drawn: 0 };
+}
+
+/** Shield: a straight wall parallel to our goal, just inside the area, across where the ball is heading. */
+function planShield(state: MatchState, id: PlayerId, ink: number): Point[][] | undefined {
+	const mine = state.arena.sides.findIndex((k) => k.type === 'goal' && k.player === id);
+	if (mine < 0) return undefined;
 	const side = worldSides(state.shape)[mine];
-	const toWorld = (along: number, depth: number) => ({
+	const at = (along: number, depth: number) => ({
 		x: side.mid.x + side.tangent.x * along + side.normal.x * depth,
 		y: side.mid.y + side.tangent.y * along + side.normal.y * depth
 	});
-
-	if (!progress.plan) {
-		// Closest line to our goal that's still paintable.
-		let depth = 0;
-		while (depth < 1.5 && !canPaintAt(state, toWorld(0, depth))) depth += 0.01;
-		depth += 0.02;
-		// Where will the ball cross that line? Otherwise, wherever it is now.
-		let center = alongOf(side, state.ball);
-		const vn = state.ball.vx * side.normal.x + state.ball.vy * side.normal.y;
-		if (vn < 0) {
-			const t = (depthOf(side, state.ball) - depth) / -vn;
-			if (t > 0) center = alongOf(side, { x: state.ball.x + state.ball.vx * t, y: state.ball.y + state.ball.vy * t });
-		}
-		// As wide as the ink allows, but only where it's paintable.
-		const half = progress.ink / 2;
-		let from = center - half;
-		let to = center + half;
-		while (from < to && !canPaintAt(state, toWorld(from, depth))) from += 0.01;
-		while (to > from && !canPaintAt(state, toWorld(to, depth))) to -= 0.01;
-		progress.plan = { fromAlong: from, toAlong: to, depth, drawn: 0 };
+	let depth = 0;
+	while (depth < 1.5 && !canPaintAt(state, at(0, depth))) depth += 0.01;
+	depth += 0.02;
+	let center = alongOf(side, state.ball);
+	const vn = state.ball.vx * side.normal.x + state.ball.vy * side.normal.y;
+	if (vn < 0) {
+		const t = (depthOf(side, state.ball) - depth) / -vn;
+		if (t > 0) center = alongOf(side, { x: state.ball.x + state.ball.vx * t, y: state.ball.y + state.ball.vy * t });
 	}
+	let from = center - ink / 2;
+	let to = center + ink / 2;
+	while (from < to && !canPaintAt(state, at(from, depth))) from += 0.01;
+	while (to > from && !canPaintAt(state, at(to, depth))) to -= 0.01;
+	return to - from > 0.1 ? [[at(from, depth), at(to, depth)]] : undefined;
+}
 
-	const plan = progress.plan;
-	const length = plan.toAlong - plan.fromAlong;
-	if (length <= 0 || plan.drawn >= length) return [];
-	plan.drawn = Math.min(length, plan.drawn + PAINT.botPenSpeed * dt);
-	return paint(state, id, toWorld(plan.fromAlong + plan.drawn, plan.depth));
+/**
+ * Block: a ring on the ball's path. It's drawn starting from the side facing the ball, so only that
+ * half needs to be finished before the ball arrives. Returns undefined if no ring fits in time
+ * (e.g. the ball is about to leave the paint area).
+ */
+function planBlock(state: MatchState, ink: number): Point[][] | undefined {
+	const ball = state.ball;
+	const speed = Math.hypot(ball.vx, ball.vy);
+	if (speed < 1e-6) return undefined;
+	const facing = Math.atan2(-ball.vy, -ball.vx); // from the ring's center back toward the ball
+	// Biggest ring that fits; smaller ones fit in tighter spots and finish sooner.
+	for (const size of [0.1, 0.075, 0.055]) {
+		const radius = Math.min(size, ink / (2 * Math.PI) - 0.01);
+		if (radius < 0.04) continue;
+		const halfDrawTime = (Math.PI * radius) / PAINT.botPenSpeed;
+		for (let t = halfDrawTime + 0.1; t <= 3; t += 0.05) {
+			const center = { x: ball.x + ball.vx * t, y: ball.y + ball.vy * t };
+			// Start a quarter turn before the ball-facing point and go around, so the half facing the
+			// ball is done first.
+			const ring = arc(center, radius, facing - Math.PI / 2, facing + Math.PI * 1.5, 24);
+			if (ring.every((p) => canPaintAt(state, p))) return [ring];
+		}
+	}
+	return undefined;
+}
+
+/** Smiley: head, two eyes and a smile in the middle of the arena, nudged off-center at random. */
+function planSmiley(state: MatchState, ink: number): Point[][] | undefined {
+	const offset = { x: (nextRandom(state) - 0.5) * 0.3, y: (nextRandom(state) - 0.5) * 0.3 };
+	for (let scale = 1; scale >= 0.4; scale -= 0.1) {
+		for (const nudge of [1, 0.5, 0]) {
+			const c = { x: offset.x * nudge, y: offset.y * nudge };
+			const r = 0.16 * scale;
+			// Eyes above the middle, smile below (on screen, y points down).
+			const head = circle(c, r, 24);
+			const eye = (dx: number) => [
+				{ x: c.x + dx * r, y: c.y - 0.45 * r },
+				{ x: c.x + dx * r, y: c.y - 0.2 * r }
+			];
+			const smile = arc(c, 0.55 * r, Math.PI * 0.2, Math.PI * 0.8, 10);
+			const strokes = [head, eye(-0.35), eye(0.35), smile];
+			const total = strokes.reduce((sum, st) => sum + polylineLength(st), 0);
+			if (total <= ink && strokes.every((st) => st.every((p) => canPaintAt(state, p)))) return strokes;
+		}
+	}
+	return undefined;
+}
+
+/** Scribble: a wandering squiggle that bounces around inside the area until the ink runs out. */
+function planScribble(state: MatchState, ink: number): Point[][] | undefined {
+	let start: Point | undefined;
+	for (let i = 0; i < 40 && !start; i++) {
+		const p = { x: (nextRandom(state) - 0.5) * 1.2, y: (nextRandom(state) - 0.5) * 1.2 };
+		if (canPaintAt(state, p)) start = p;
+	}
+	if (!start) return undefined;
+	const points = [start];
+	let heading = nextRandom(state) * Math.PI * 2;
+	let length = 0;
+	const step = 0.05;
+	while (length + step <= ink && points.length < 400) {
+		heading += (nextRandom(state) - 0.5) * 2; // up to about 57 degrees either way per step
+		const last = points[points.length - 1];
+		let next = { x: last.x + Math.cos(heading) * step, y: last.y + Math.sin(heading) * step };
+		if (!canPaintAt(state, next)) {
+			// Hit the edge of the area: turn back toward the middle.
+			heading = Math.atan2(-last.y, -last.x) + (nextRandom(state) - 0.5);
+			next = { x: last.x + Math.cos(heading) * step, y: last.y + Math.sin(heading) * step };
+			if (!canPaintAt(state, next)) break;
+		}
+		points.push(next);
+		length += step;
+	}
+	return points.length > 2 ? [points] : undefined;
+}
+
+function circle(c: Point, r: number, n: number): Point[] {
+	return arc(c, r, 0, Math.PI * 2, n);
+}
+
+function arc(c: Point, r: number, from: number, to: number, n: number): Point[] {
+	return Array.from({ length: n + 1 }, (_, i) => {
+		const a = from + ((to - from) * i) / n;
+		return { x: c.x + Math.cos(a) * r, y: c.y + Math.sin(a) * r };
+	});
+}
+
+function polylineLength(points: Point[]): number {
+	let sum = 0;
+	for (let i = 1; i < points.length; i++) sum += Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
+	return sum;
+}
+
+/** The point `d` along a polyline. */
+function pointAlong(points: Point[], d: number): Point {
+	for (let i = 1; i < points.length; i++) {
+		const a = points[i - 1];
+		const b = points[i];
+		const len = Math.hypot(b.x - a.x, b.y - a.y);
+		if (d <= len) return { x: a.x + ((b.x - a.x) * d) / (len || 1), y: a.y + ((b.y - a.y) * d) / (len || 1) };
+		d -= len;
+	}
+	return points[points.length - 1];
 }
 
 /** Remove all paint (e.g. when the arena changes shape). */

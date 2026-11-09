@@ -12,6 +12,7 @@ import {
 	usePowerup,
 	worldSides,
 	type MatchEvent,
+	type BotPaintStyle,
 	type MatchState,
 	type Point
 } from '../src';
@@ -151,23 +152,78 @@ describe('paint in play', () => {
 });
 
 describe('bots', () => {
-	it('paint a shield in front of their own goal, inside the area', () => {
-		const state = createMatch({ players: Array.from({ length: 4 }, (_, id) => ({ id, ai: id === 1 })), seed: 2, powerups: { enabled: false } });
-		run(state, state.config.serveDelay + 0.5);
-		startPainting(state, 1);
-		run(state, 3);
+	/** A 4-player match with one bot (id 1) that's been handed Paint in `style`, ball in play. */
+	function botPainting(style?: BotPaintStyle, seed = 2, ballAcrossMiddle = false) {
+		const state = createMatch({ players: Array.from({ length: 4 }, (_, id) => ({ id, ai: id === 1 })), seed, powerups: { enabled: false } });
+		run(state, state.config.serveDelay + 0.3);
+		// Optionally put the ball on a path straight across the middle, where there's room to block it.
+		if (ballAcrossMiddle) Object.assign(state.ball, { x: -0.55, y: 0.05, vx: state.tuning.ballSpeed, vy: 0 });
+		state.players.get(1)!.held = { kind: 'paint', heldFor: 0 };
+		usePowerup(state, 1);
+		const effect = state.powerups.effects.find((e) => e.kind === 'paint')!;
+		if (style) effect.paint!.style = style;
+		const ball = { ...state.ball };
+		run(state, 4);
+		const points = state.powerups.paint.flatMap((s) => [s.a, s.b]);
+		return { state, effect, ball, points };
+	}
+
+	const centroid = (pts: Point[]) => ({ x: pts.reduce((a, p) => a + p.x, 0) / pts.length, y: pts.reduce((a, p) => a + p.y, 0) / pts.length });
+
+	it.each(['shield', 'block', 'smiley', 'scribble'] as BotPaintStyle[])('%s: stays inside the paint area and within its ink', (style) => {
+		const { state, effect, points } = botPainting(style);
+		// Block falls back to a shield when no ring fits in the ball's path in time.
+		expect(style === 'block' ? ['block', 'shield'] : [style]).toContain(effect.paint!.plan!.style);
+		expect(points.length).toBeGreaterThan(4);
+		expect(painted(state)).toBeLessThanOrEqual(PAINT.ink + 1e-9);
+		for (const p of points) expect(canPaintAt(state, p)).toBe(true);
+	});
+
+	it('shield: a straight wall in front of its own goal', () => {
+		const { state, points } = botPainting('shield');
 		const mine = state.arena.sides.findIndex((k) => k.type === 'goal' && k.player === 1);
 		const side = worldSides(state.shape)[mine];
+		const depths = points.map((p) => (p.x - side.a.x) * side.normal.x + (p.y - side.a.y) * side.normal.y);
+		expect(Math.max(...depths)).toBeLessThan(0.5); // close to its own goal
+		expect(Math.max(...depths) - Math.min(...depths)).toBeLessThan(1e-6); // parallel to it
 		expect(painted(state)).toBeGreaterThan(0.5);
-		for (const s of state.powerups.paint) {
-			expect(s.owner).toBe(1);
-			for (const p of [s.a, s.b]) {
-				expect(canPaintAt(state, p)).toBe(true);
-				// closer to its own goal than to the middle of the arena
-				const depth = (p.x - side.a.x) * side.normal.x + (p.y - side.a.y) * side.normal.y;
-				expect(depth).toBeLessThan(0.5);
-			}
-		}
+	});
+
+	it("block: a ring sitting on the ball's path", () => {
+		const { points, ball, effect } = botPainting('block', 2, true);
+		expect(effect.paint!.plan!.style).toBe('block');
+		const c = centroid(points);
+		const radii = points.map((p) => Math.hypot(p.x - c.x, p.y - c.y));
+		expect(Math.max(...radii) - Math.min(...radii)).toBeLessThan(0.02); // round
+		expect(Math.min(...radii)).toBeGreaterThan(0.04);
+		// The ring's center is on the line the ball was travelling along when the bot planned it.
+		const speed = Math.hypot(ball.vx, ball.vy);
+		const offLine = Math.abs((c.x - ball.x) * ball.vy - (c.y - ball.y) * ball.vx) / speed;
+		expect(offLine).toBeLessThan(0.03);
+		expect((c.x - ball.x) * ball.vx + (c.y - ball.y) * ball.vy).toBeGreaterThan(0); // ahead of the ball
+	});
+
+	it('smiley: a face (head, two eyes, a smile) near the middle', () => {
+		const { effect, points } = botPainting('smiley');
+		expect(effect.paint!.plan!.strokes).toHaveLength(4);
+		const c = centroid(points);
+		expect(Math.hypot(c.x, c.y)).toBeLessThan(0.25); // middle, give or take the random offset
+		const headRadius = Math.max(...points.map((p) => Math.hypot(p.x - c.x, p.y - c.y)));
+		expect(headRadius).toBeGreaterThan(0.05);
+	});
+
+	it('scribble: a wandering line using most of the ink', () => {
+		const { state, points } = botPainting('scribble');
+		expect(painted(state)).toBeGreaterThan(PAINT.ink * 0.6);
+		const xs = points.map((p) => p.x);
+		const ys = points.map((p) => p.y);
+		expect(Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys))).toBeGreaterThan(0.15);
+	});
+
+	it('pick all four styles at random over many uses', () => {
+		const seen = new Set<string>();
+		for (let seed = 1; seed <= 40 && seen.size < 4; seed++) seen.add(botPainting(undefined, seed, true).effect.paint!.plan!.style);
+		expect([...seen].sort()).toEqual(['block', 'scribble', 'shield', 'smiley']);
 	});
 });
 
