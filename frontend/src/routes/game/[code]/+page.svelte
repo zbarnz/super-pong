@@ -9,6 +9,7 @@
 		DEFAULT_TUNING,
 		goalEnds,
 		goalIndex,
+		maxDepth,
 		paddleTravel,
 		POWERUPS,
 		type ArenaView,
@@ -89,8 +90,10 @@
 	let flash: { id: string; until: number } | undefined;
 
 	// Your own paddle is predicted locally so it responds instantly.
-	let predicted: number | undefined;
-	let sentInput: LaneInput = 0;
+	let predicted: { offset: number; depth: number } | undefined;
+	let sentInput = { lane: 0 as LaneInput, depth: 0 as LaneInput };
+	/** You have Free Roam right now (←/→ move your paddle off the goal line). */
+	let roaming = false;
 	/**
 	 * How far the camera is turned to cancel your goal's movement during Spin Arena (so you see
 	 * the arena turn). Follows the spin while it lasts, then eases back to 0.
@@ -170,6 +173,8 @@
 		}
 		if (amHost !== (s.host === me)) amHost = s.host === me;
 
+		const nowRoaming = [...(s.effects ?? [])].some((e) => e.kind === 'freeRoam' && e.owner === me);
+		if (nowRoaming !== roaming) roaming = nowRoaming;
 		const held = (s.players.get(me)?.powerup ?? '') as PowerupKind | '';
 		if (held !== myPowerup) myPowerup = held;
 		const effects = [...(s.effects ?? [])].map((e) => {
@@ -256,7 +261,7 @@
 		return snapshots[snapshots.length - 1];
 	}
 
-	function viewOf(snap: Snapshot, myOffset?: number): ArenaView<string> {
+	function viewOf(snap: Snapshot, mine?: { offset: number; depth: number }): ArenaView<string> {
 		return arenaView<string>({
 			shape: { offset: snap.offset, spans: snap.spans },
 			from: snap.from.map(decodeSide),
@@ -265,7 +270,7 @@
 			tuning,
 			pose: (id) => {
 				const pose = snap.poses.get(id);
-				return pose && id === me && myOffset !== undefined ? { ...pose, offset: myOffset } : pose;
+				return pose && id === me && mine ? { ...pose, ...mine } : pose;
 			},
 			cornerScale: (key) => room?.state.cornerScale.get(key) ?? 1
 		});
@@ -290,9 +295,14 @@
 		if (mine >= 0) camera.faceLeft(view.sides[mine]);
 		else camera.rotation -= cameraSpin; // you're out: keep the last view, minus the spin added below
 
+		const playing = mine >= 0 && phase === 'playing';
 		const up = keys.has('arrowup') || keys.has('w');
 		const down = keys.has('arrowdown') || keys.has('s');
-		const input = mine >= 0 && phase === 'playing' ? camera.laneInput(view.sides[mine], up === down ? 0 : up ? -1 : 1) : 0;
+		const input = playing ? camera.laneInput(view.sides[mine], up === down ? 0 : up ? -1 : 1) : 0;
+		// Your goal is on the left, so right = out into the arena, left = back to your goal line.
+		const left = keys.has('arrowleft') || keys.has('a');
+		const right = keys.has('arrowright') || keys.has('d');
+		const depthInput: LaneInput = playing && left !== right ? (right ? 1 : -1) : 0;
 
 		// What you see: while the arena spins, hold the camera still so you watch it turn (your goal
 		// included); once it stops, swing the camera back the shortest way so your goal is on the left.
@@ -303,24 +313,35 @@
 			cameraSpin = Math.abs(cameraSpin) < 0.002 ? 0 : cameraSpin * Math.exp(-dt * 4);
 		}
 		camera.rotation += cameraSpin;
-		if (input !== sentInput) {
-			sentInput = input;
-			room.send('input', input);
+		if (input !== sentInput.lane || depthInput !== sentInput.depth) {
+			sentInput = { lane: input, depth: depthInput };
+			room.send('input', sentInput);
 		}
 
 		// Predict your own paddle: move it now with the same speed and limits the server uses,
 		// and ease back to the server's position whenever you're not pressing anything.
 		const serverMine = snapshots[snapshots.length - 1]?.poses.get(me);
 		if (mine >= 0 && serverMine) {
-			predicted ??= serverMine.offset;
-			if (input !== 0) {
-				const kinds = view.to;
-				const scale = (key: string) => room?.state.cornerScale.get(key) ?? 1;
-				const ends = goalEnds(kinds, mine, (v) => bumperRadiusAt(kinds, v, tuning, scale));
-				const travel = paddleTravel(view.sides[mine], ends, serverMine, tuning);
-				if (travel > 0) predicted = Math.max(-1, Math.min(1, predicted + (input * tuning.paddleSpeed * dt) / travel));
+			predicted ??= { offset: serverMine.offset, depth: serverMine.depth };
+			const side = view.sides[mine];
+			const kinds = view.to;
+			const scale = (key: string) => room?.state.cornerScale.get(key) ?? 1;
+			const ends = goalEnds(kinds, mine, (v) => bumperRadiusAt(kinds, v, tuning, scale));
+			const ease = Math.min(1, dt * 12);
+			if (roaming && depthInput !== 0) {
+				const deepest = maxDepth(side, ends, { ...serverMine, depth: predicted.depth }, tuning);
+				const depth = predicted.depth + depthInput * tuning.paddleSpeed * dt;
+				predicted.depth = Math.max(tuning.paddleInset, Math.min(deepest, depth));
 			} else {
-				predicted = lerp(predicted, serverMine.offset, Math.min(1, dt * 12));
+				predicted.depth = lerp(predicted.depth, serverMine.depth, ease);
+			}
+			if (input !== 0) {
+				const travel = paddleTravel(side, ends, { ...serverMine, depth: predicted.depth }, tuning);
+				if (travel > 0) {
+					predicted.offset = Math.max(-1, Math.min(1, predicted.offset + (input * tuning.paddleSpeed * dt) / travel));
+				}
+			} else {
+				predicted.offset = lerp(predicted.offset, serverMine.offset, ease);
 			}
 			view = viewOf(snap, predicted);
 		}
@@ -374,7 +395,7 @@
 			return;
 		}
 		const k = e.key.toLowerCase();
-		if (['w', 's', 'arrowup', 'arrowdown'].includes(k)) {
+		if (['w', 's', 'a', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) {
 			e.preventDefault();
 			keys.add(k);
 		}
@@ -515,7 +536,10 @@
 				{/each}
 			</div>
 		{/if}
-		<p class="hint">Your goal is on the left. Move with <kbd>↑</kbd>/<kbd>↓</kbd> or <kbd>W</kbd>/<kbd>S</kbd>.</p>
+		<p class="hint">
+			Your goal is on the left. Move with <kbd>↑</kbd>/<kbd>↓</kbd> or <kbd>W</kbd>/<kbd>S</kbd>.
+			{#if roaming}<strong class="roam">Free Roam: <kbd>←</kbd>/<kbd>→</kbd> or <kbd>A</kbd>/<kbd>D</kbd> to leave your goal line!</strong>{/if}
+		</p>
 	{/if}
 </main>
 
@@ -701,6 +725,13 @@
 	.secs {
 		opacity: 0.7;
 		font-variant-numeric: tabular-nums;
+	}
+
+	.roam {
+		display: block;
+		margin-top: 4px;
+		color: var(--tertiary-color);
+		opacity: 1;
 	}
 
 	.hint,

@@ -110,3 +110,32 @@ export function paddleFor(side: Side, ends: GoalEnds, pose: PaddlePose, tuning: 
 		half
 	};
 }
+
+/**
+ * The deepest a paddle can sit in front of its goal and still fit: the arena narrows toward the
+ * middle, so past some depth there's no room left for the paddle between the corners. Capped at
+ * `tuning.roamMaxDepth`.
+ */
+export function maxDepth(side: Side, ends: GoalEnds, pose: PaddlePose, tuning: Tuning = DEFAULT_TUNING): number {
+	const fits = (depth: number) => paddleTravel(side, ends, { ...pose, depth }, tuning) > 0.01;
+	let lo = tuning.paddleInset;
+	let hi = Math.max(lo, tuning.roamMaxDepth);
+	if (fits(hi)) return hi;
+	if (!fits(lo)) return lo;
+	for (let i = 0; i < 30; i++) {
+		const mid = (lo + hi) / 2;
+		if (fits(mid)) lo = mid;
+		else hi = mid;
+	}
+	return lo;
+}
+
+/** Distance of `p` in front of the goal line (into the arena). */
+export function depthOf(side: Side, p: Point): number {
+	return (p.x - side.a.x) * side.normal.x + (p.y - side.a.y) * side.normal.y;
+}
+
+/** Position of `p` along the goal, measured from its middle (positive = toward the side's end vertex). */
+export function alongOf(side: Side, p: Point): number {
+	return (p.x - side.mid.x) * side.tangent.x + (p.y - side.mid.y) * side.tangent.y;
+}

@@ -22,6 +22,8 @@ export interface Tuning {
 	/** Paddles are capsules: a segment with rounded ends of this radius. */
 	paddleRadius: number;
 	paddleSpeed: number;
+	/** Free Roam: the deepest a paddle may go (it also stops where the arena gets too narrow). */
+	roamMaxDepth: number;
 
 	bumperRadius: number;
 
@@ -54,6 +56,7 @@ export const DEFAULT_TUNING: Readonly<Tuning> = Object.freeze({
 	paddleInset: 0.047,
 	paddleRadius: 0.013,
 	paddleSpeed: 1.3,
+	roamMaxDepth: 0.45,
 
 	bumperRadius: 0.031,
 

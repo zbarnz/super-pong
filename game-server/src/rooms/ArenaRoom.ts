@@ -66,8 +66,12 @@ export class ArenaRoom extends Room<{ state: GameState }> {
 		// Private lobbies are reachable only by code; public ones are used for quick match.
 		if (options.private) await this.setPrivate(true);
 
-		this.onMessage('input', (client, dir: unknown) => {
-			if (this.match && (dir === -1 || dir === 0 || dir === 1)) setInput(this.match, client.sessionId, dir as LaneInput);
+		// { lane, depth }: slide along the goal, and (with Free Roam) move off the goal line. Each -1, 0 or 1.
+		this.onMessage('input', (client, msg: unknown) => {
+			if (!this.match || typeof msg !== 'object' || msg === null) return;
+			const { lane, depth } = msg as { lane?: unknown; depth?: unknown };
+			const valid = (v: unknown): v is LaneInput => v === -1 || v === 0 || v === 1;
+			if (valid(lane) && valid(depth)) setInput(this.match, client.sessionId, lane, depth);
 		});
 		this.onMessage('usePowerup', (client) => {
 			if (this.match && this.state.phase === 'playing') this.handleEvents(usePowerup(this.match, client.sessionId));

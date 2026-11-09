@@ -20,7 +20,7 @@
  * Powerups (powerups.ts) are built on those hooks: bubbles spawn, the ball collects them for
  * whoever touched it last, and active effects are re-applied every tick.
  */
-import { aiOffset } from './ai';
+import { aiFreeRoam, aiOffset } from './ai';
 import {
 	cornerKey,
 	createArena,
@@ -35,13 +35,14 @@ import {
 	type SideKind
 } from './arena';
 import { easeInOutCubic, shapeAt, vertices, type Shape, type Side } from './geometry';
-import { defaultPose, goalEnds, paddleFor, paddleTravel, type GoalEnds, type Paddle, type PaddlePose } from './paddle';
+import { defaultPose, goalEnds, maxDepth, paddleFor, paddleTravel, type GoalEnds, type Paddle, type PaddlePose } from './paddle';
 import { serve, stepBall, worldSides, type Ball, type Collider } from './physics';
 import {
 	applyEffects,
 	clearBubbles,
 	createPowerupState,
 	DEFAULT_POWERUP_CONFIG,
+	isRoaming,
 	stepPowerups,
 	stepSpin,
 	type HeldPowerup,
@@ -83,6 +84,8 @@ export interface PlayerState {
 	/** Where the paddle is and how big it is. Survives the arena changing shape. */
 	paddle: PaddlePose;
 	input: LaneInput;
+	/** With Free Roam: pushing the paddle away from (+1) or back toward (-1) the goal line. */
+	depthInput: LaneInput;
 	/** Driven by the computer instead of `input`. */
 	ai: boolean;
 	/** Where on its paddle a computer player tries to hit the ball; re-rolled after every paddle hit. */
@@ -185,14 +188,20 @@ export function createMatch({ players, seed = 1, config, tuning, powerups }: Cre
 }
 
 function newPlayer(state: MatchState, id: PlayerId, ai: boolean): PlayerState {
-	return { id, paddle: defaultPose(state.tuning), input: 0, ai, aim: 0, conceded: 0 };
+	return { id, paddle: defaultPose(state.tuning), input: 0, depthInput: 0, ai, aim: 0, conceded: 0 };
 }
 
 // ─── Commands ────────────────────────────────────────────────────────────────
 
-export function setInput(state: MatchState, id: PlayerId, input: LaneInput): void {
+/**
+ * A player's controls: `input` slides the paddle along the goal; `depth` (only with Free Roam)
+ * moves it away from (+1) or back toward (-1) the goal line.
+ */
+export function setInput(state: MatchState, id: PlayerId, input: LaneInput, depth: LaneInput = 0): void {
 	const player = state.players.get(id);
-	if (player) player.input = input;
+	if (!player) return;
+	player.input = input;
+	player.depthInput = depth;
 }
 
 /** Add a player; their goal grows into the arena. Returns the events, or none if it isn't allowed right now. */
@@ -350,12 +359,36 @@ function movePaddles(state: MatchState, sides: Side[], dt: number) {
 		const player = state.players.get(kind.player);
 		if (!player) return;
 		const pose = player.paddle;
+		const side = sides[i];
 		const ends = endsOf(state, kinds, i);
+		const t = state.tuning;
+		const roaming = isRoaming(state, player.id);
+		const deepest = roaming ? maxDepth(side, ends, pose, t) : t.paddleInset;
+
+		if (player.ai && roaming) {
+			const next = aiFreeRoam({ side, ends, pose, ball: state.ball, dt, aim: player.aim, tuning: t, maxDepth: deepest });
+			pose.offset = next.offset;
+			pose.depth = next.depth;
+			return;
+		}
+
+		// Depth: under the player's control with Free Roam; otherwise glide back to the goal line.
+		const along = pose.offset * paddleTravel(side, ends, pose, t);
+		const target = roaming ? pose.depth + player.depthInput * t.paddleSpeed * dt : t.paddleInset;
+		const step = t.paddleSpeed * dt;
+		const depth = Math.max(t.paddleInset, Math.min(deepest, pose.depth + Math.max(-step, Math.min(step, target - pose.depth))));
+		let travel = paddleTravel(side, ends, pose, t);
+		if (depth !== pose.depth) {
+			// Keep the paddle where it was along the goal as the room at its new depth changes.
+			pose.depth = depth;
+			travel = paddleTravel(side, ends, pose, t);
+			if (travel > 0) pose.offset = Math.max(-1, Math.min(1, along / travel));
+		}
+
 		if (player.ai) {
-			pose.offset = aiOffset({ side: sides[i], ends, pose, ball: state.ball, dt, aim: player.aim, tuning: state.tuning });
+			pose.offset = aiOffset({ side, ends, pose, ball: state.ball, dt, aim: player.aim, tuning: t });
 		} else {
-			const travel = paddleTravel(sides[i], ends, pose, state.tuning);
-			const delta = travel > 0 ? (player.input * state.tuning.paddleSpeed * dt) / travel : 0;
+			const delta = travel > 0 ? (player.input * t.paddleSpeed * dt) / travel : 0;
 			pose.offset = Math.max(-1, Math.min(1, pose.offset + delta));
 		}
 	});

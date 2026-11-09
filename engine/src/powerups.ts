@@ -9,14 +9,15 @@
  *
  * Adding a powerup:
  *   1. add its kind to `PowerupKind` and an entry to `POWERUPS`
- *   2. describe what it does in `applyEffects` (or as a one-off in `usePowerup`)
+ *   2. describe what it does in `applyEffects` (or as a one-off in `usePowerup`, or per tick like
+ *      `stepSpin`, or by checking for it where it matters like `isRoaming`)
  */
 import { cornerKey, hasBumper } from './arena';
 import type { MatchEvent, MatchState, PlayerId } from './match';
 import { worldSides } from './physics';
 import { nextRandom } from './rng';
 
-export type PowerupKind = 'shrinkOpponents' | 'removeBarriers' | 'spinArena';
+export type PowerupKind = 'shrinkOpponents' | 'removeBarriers' | 'spinArena' | 'freeRoam';
 
 export interface PowerupInfo {
 	name: string;
@@ -29,7 +30,8 @@ export interface PowerupInfo {
 export const POWERUPS: Readonly<Record<PowerupKind, PowerupInfo>> = Object.freeze({
 	shrinkOpponents: { name: 'Shrink Opponents', glyph: '−', duration: 10 },
 	removeBarriers: { name: 'Remove Barriers', glyph: '○', duration: 10 },
-	spinArena: { name: 'Spin Arena', glyph: '↻', duration: 8 }
+	spinArena: { name: 'Spin Arena', glyph: '↻', duration: 8 },
+	freeRoam: { name: 'Free Roam', glyph: '✥', duration: 10 }
 });
 
 export const POWERUP_KINDS = Object.keys(POWERUPS) as PowerupKind[];
@@ -43,6 +45,7 @@ const SPIN_RATE = 0.8;
 const SPIN_ACCEL = 2.5;
 
 export interface PowerupConfig {
+	/** Whether bubbles spawn. Effects already in play still run (and expire) either way. */
 	enabled: boolean;
 	/** Which powerups can spawn. */
 	kinds: PowerupKind[];
@@ -178,7 +181,6 @@ export function stepPowerups(state: MatchState, dt: number, from?: { x: number; 
 	const cfg = state.powerupConfig;
 	const pu = state.powerups;
 	const events: MatchEvent[] = [];
-	if (!cfg.enabled) return events;
 
 	// Effects
 	for (const e of pu.effects) e.elapsed += dt;
@@ -191,7 +193,7 @@ export function stepPowerups(state: MatchState, dt: number, from?: { x: number; 
 	for (const b of pu.bubbles) b.age += dt;
 	pu.bubbles = pu.bubbles.filter((b) => b.age < cfg.bubbleLifetime);
 	pu.spawnIn -= dt;
-	if (pu.spawnIn <= 0) {
+	if (pu.spawnIn <= 0 && cfg.enabled) {
 		pu.spawnIn = between(state, cfg.spawnEvery);
 		if (pu.bubbles.length < cfg.maxBubbles) {
 			const b = spawnBubble(state);
@@ -326,6 +328,11 @@ export function applyEffects(state: MatchState): void {
 			});
 		}
 	}
+}
+
+/** Whether `id` can currently move their paddle off the goal line (Free Roam). */
+export function isRoaming(state: MatchState, id: PlayerId): boolean {
+	return state.powerups.effects.some((e) => e.kind === 'freeRoam' && e.owner === id);
 }
 
 /** Drop all bubbles (e.g. when the arena changes shape and old spots may no longer be valid). */
