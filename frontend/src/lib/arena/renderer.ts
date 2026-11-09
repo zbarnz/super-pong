@@ -1,5 +1,5 @@
 /**
- * Canvas drawing for the arena, shared by the test arena and the online game.
+ * Canvas drawing for the arena.
  * Everything geometric comes from the engine's `ArenaView`; this only decides how it looks.
  */
 import type { ArenaView, LaneInput, Point, Side, SideKind } from '@superpong/engine';
@@ -53,20 +53,6 @@ export class Camera {
 		const upY = -Math.cos(this.rotation);
 		const upAlongGoal = Math.sign(side.tangent.x * upX + side.tangent.y * upY) || 1;
 		return (-screen * upAlongGoal) as LaneInput;
-	}
-
-	/** Index of the side nearest a canvas point, if within `maxPx`. */
-	sideAt(view: ArenaView<unknown>, p: Point, maxPx = 40 * (this.size / 600)): number {
-		let best = -1;
-		let bestDist = Infinity;
-		view.sides.forEach((s, i) => {
-			const d = distanceToSegment(p, this.toScreen(s.a), this.toScreen(s.b));
-			if (d < bestDist) {
-				bestDist = d;
-				best = i;
-			}
-		});
-		return bestDist <= maxPx ? best : -1;
 	}
 }
 
@@ -192,14 +178,6 @@ function line(ctx: CanvasRenderingContext2D, camera: Camera, a: Point, b: Point)
 	ctx.moveTo(sa.x, sa.y);
 	ctx.lineTo(sb.x, sb.y);
 	ctx.stroke();
-}
-
-function distanceToSegment(p: Point, a: Point, b: Point) {
-	const dx = b.x - a.x;
-	const dy = b.y - a.y;
-	const len2 = dx * dx + dy * dy || 1;
-	const k = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2));
-	return Math.hypot(p.x - (a.x + k * dx), p.y - (a.y + k * dy));
 }
 
 /** Size the canvas backing store for crisp lines on high-DPI screens. */

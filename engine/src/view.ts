@@ -1,7 +1,7 @@
 /**
  * What a renderer needs to draw the arena, computed from either a local match or a network
- * snapshot. Keeping this in the engine means the test arena and the online game draw exactly
- * the same geometry the physics uses.
+ * snapshot. Keeping this in the engine means clients draw exactly the geometry the server's
+ * physics uses.
  */
 import type { SideKind } from './arena';
 import { vertices, type Point, type Shape, type Side } from './geometry';
@@ -62,7 +62,7 @@ export function arenaView<P>(snap: ArenaSnapshot<P>): ArenaView<P> {
 	};
 }
 
-/** Snapshot of a local match (what the test arena draws, and what the server sends). */
+/** Snapshot of a local match (what the server sends to clients). */
 export function matchSnapshot(state: MatchState): ArenaSnapshot<PlayerId> {
 	const settled = state.arena.sides;
 	return {

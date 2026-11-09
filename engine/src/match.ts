@@ -5,8 +5,8 @@
  *   setInput(match, 'a', 1);
  *   const events = tick(match, 1 / 60);
  *
- * The browser test arena and the game server both drive this the same way: feed in inputs and
- * commands, call `tick`, then draw or broadcast the state and react to the returned events.
+ * The game server drives it this way (and tests do too): feed in inputs and commands, call
+ * `tick`, then broadcast the state and react to the returned events.
  * All randomness comes from the seeded state, so the same seed and inputs replay identically.
  *
  * Hooks for powerups and game modes, all plain data on the state:
@@ -49,7 +49,7 @@ export interface MatchConfig {
 	maxPlayers: number;
 	/**
 	 * Goals a player can let in before they're knocked out. Undefined = unlimited (no one is ever
-	 * knocked out by goals; the test arena plays this way).
+	 * knocked out by goals).
 	 */
 	lives?: number;
 }

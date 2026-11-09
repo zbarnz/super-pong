@@ -83,11 +83,6 @@
 			<input type="text" bind:value={lobbyCode} placeholder="Enter lobby code" maxlength="8" />
 			<button type="submit" class="join-lobby" disabled={busy}>Join Lobby</button>
 		</form>
-
-		<div class="lobby-section">
-			<h2>Arena Lab</h2>
-			<button class="test-arena" on:click={() => goto('/arena')}>Test Arena</button>
-		</div>
 	</section>
 </main>
 
@@ -188,11 +183,6 @@
 		background-color: var(--secondary-color);
 	}
 
-	.test-arena {
-		background-color: #3a3f4b;
-	}
-
-	.test-arena:hover:enabled,
 	.quick-match:hover:enabled,
 	.create-lobby:hover:enabled,
 	.join-lobby:hover:enabled {

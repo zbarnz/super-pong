@@ -7,11 +7,11 @@ An npm workspace with three packages:
 | Folder         | What                                                                                                |
 | -------------- | --------------------------------------------------------------------------------------------------- |
 | `engine/`      | `@superpong/engine`: arena geometry, shape changes and physics. Pure TypeScript, no DOM, with tests |
-| `frontend/`    | SvelteKit app: UI, canvas rendering, the test arena, and REST routes (`/api/users`) on Postgres     |
+| `frontend/`    | SvelteKit app: UI, canvas rendering, and REST routes (`/api/users`) on Postgres                     |
 | `game-server/` | [Colyseus](https://colyseus.io) server: lobbies, and runs matches with the engine                  |
 
 The arena is an N-sided shape, one goal per player, with round bumpers between neighbouring goals. With two
-players left it becomes a classic pong court. Try it at `/arena` (you're P1, move with ↑/↓).
+players left it becomes a classic pong court.
 
 The game server runs the engine at 60 Hz and sends a compact snapshot of the arena 30 times a second. Clients
 only send paddle input. They smooth everything between snapshots, and move their own paddle immediately so it
