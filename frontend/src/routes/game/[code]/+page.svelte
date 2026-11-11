@@ -32,6 +32,12 @@
 
 	/** Render this far behind the newest snapshot so there are always two to interpolate between. */
 	const INTERP_DELAY_MS = 45;
+	/** The render delay adapts to the connection: at least INTERP_DELAY_MS, more on jittery Wi-Fi. */
+	const MAX_DELAY_MS = 250;
+	/** If updates run late, keep the ball gliding along its path for up to this long instead of freezing. */
+	const MAX_EXTRAPOLATE_MS = 100;
+	/** How many recent updates to judge the connection by (~2 seconds). */
+	const TIMING_SAMPLES = 120;
 	/** A ball jump this large between snapshots is a serve or reset, not motion: snap instead of sliding. */
 	const TELEPORT_DISTANCE = 0.3;
 	const GOAL_FLASH_MS = 500;
@@ -147,8 +153,20 @@
 			for (const [id, p] of s.players) {
 				poses.set(id, { offset: p.offset, lengthScale: p.lengthScale, depth: p.depth, angle: p.angle ?? 0, along: p.free ? p.along : undefined });
 			}
+			// Time each update by the server's own clock, not when it happened to arrive: on Wi-Fi updates
+			// arrive in uneven clumps, and timing by arrival made the ball stutter.
+			const at = (s.clock ?? 0) * 1000;
+			const last = snapshots[snapshots.length - 1];
+			if (last && at < last.at) {
+				// The clock went backwards: a new match started.
+				snapshots = [];
+				arrivalLag = [];
+			} else if (last && at === last.at) {
+				snapshots.pop(); // same moment again; keep the newer copy
+			}
+			noteArrival(at);
 			snapshots.push({
-				at: performance.now(),
+				at,
 				offset: s.shapeOffset,
 				spans: Array.from(s.spans),
 				from: Array.from(s.from),
@@ -179,6 +197,7 @@
 		if (phase !== s.phase) {
 			if (s.phase === 'playing') {
 				snapshots = [];
+				arrivalLag = [];
 				predicted = undefined;
 			}
 			phase = s.phase;
@@ -250,7 +269,7 @@
 		if (e.type === 'powerupCollected') {
 			const color = playerColor(room?.state.players.get(e.player)?.color ?? 0);
 			// Starts after the render delay, so it lines up with the ball reaching the bubble on screen.
-			const start = performance.now() + INTERP_DELAY_MS;
+			const start = performance.now() + renderDelay;
 			pops = [...pops, { x: e.x, y: e.y, radius: room?.state.bubbleRadius ?? 0.06, color, progress: 0, start }];
 			if (e.player === me) showToast(`You got ${POWERUPS[e.kind].name}! Press Space to use it`);
 		}
@@ -272,9 +291,53 @@
 	/** Blend two angles the short way round (a paddle crossing half a turn shouldn't spin backwards). */
 	const lerpAngle = (a: number, b: number, k: number) => a + Math.atan2(Math.sin(b - a), Math.cos(b - a)) * k;
 
-	/** The arena as of `INTERP_DELAY_MS` ago, blended between the two snapshots around that time. */
+	// ─── Connection timing ────────────────────────────────────────────────────
+
+	/** For each recent update: local arrival time minus server time (ms). Its spread is the jitter. */
+	let arrivalLag: number[] = [];
+	/** Smallest lag seen recently: local time ≈ server time + this, for the fastest updates. */
+	let clockOffset = 0;
+	let jitter = 0;
+	/** How far behind the newest server time we draw. Grows on jittery connections, shrinks back slowly. */
+	let renderDelay = INTERP_DELAY_MS;
+	let updatesThisSecond = 0;
+	let updatesPerSecond = 0;
+	let updateCountStart = 0;
+	/** Show the connection readout (add `?net` to the URL). */
+	const showNet = typeof location !== 'undefined' && new URLSearchParams(location.search).has('net');
+	let netText = '';
+
+	function noteArrival(serverMs: number) {
+		const now = performance.now();
+		arrivalLag.push(now - serverMs);
+		if (arrivalLag.length > TIMING_SAMPLES) arrivalLag.shift();
+		const sorted = [...arrivalLag].sort((x, y) => x - y);
+		clockOffset = sorted[0];
+		jitter = sorted[Math.floor(sorted.length * 0.95)] - sorted[0];
+		updatesThisSecond++;
+		if (now - updateCountStart >= 1000) {
+			updatesPerSecond = updatesThisSecond;
+			updatesThisSecond = 0;
+			updateCountStart = now;
+		}
+	}
+
+	/** Ease the render delay toward what the connection needs: up fast (to stop stalls), down slowly. */
+	function adaptDelay(dt: number) {
+		const target = Math.min(MAX_DELAY_MS, Math.max(INTERP_DELAY_MS, jitter + 1000 / 60 + 10));
+		const rate = target > renderDelay ? 4 : 0.5; // per second
+		renderDelay += (target - renderDelay) * Math.min(1, rate * dt);
+		if (showNet) {
+			const text = `${updatesPerSecond} updates/s · jitter ${Math.round(jitter)}ms · drawing ${Math.round(renderDelay)}ms behind`;
+			if (text !== netText) netText = text;
+		}
+	}
+
+	/** The arena as of `renderDelay` behind the newest server time, blended between the two snapshots around then. */
 	function interpolated(now: number): Snapshot | undefined {
-		const renderAt = now - INTERP_DELAY_MS;
+		const renderAt = now - clockOffset - renderDelay;
+		const newest = snapshots[snapshots.length - 1];
+		if (newest && renderAt > newest.at) return extrapolated(renderAt);
 		for (let i = snapshots.length - 1; i > 0; i--) {
 			const a = snapshots[i - 1];
 			const b = snapshots[i];
@@ -341,7 +404,31 @@
 				})
 			};
 		}
-		return snapshots[snapshots.length - 1];
+		return snapshots[0];
+	}
+
+	/**
+	 * Updates are running late: keep balls gliding along their last direction for a moment rather
+	 * than freezing, then hold. Everything else holds at the newest update.
+	 */
+	function extrapolated(renderAt: number): Snapshot | undefined {
+		const b = snapshots[snapshots.length - 1];
+		const a = snapshots[snapshots.length - 2];
+		if (!a || b.at <= a.at) return b;
+		const ahead = Math.min(renderAt - b.at, MAX_EXTRAPOLATE_MS);
+		const glide = (pa: Point, pb: Point) => {
+			if (Math.hypot(pb.x - pa.x, pb.y - pa.y) > TELEPORT_DISTANCE) return pb;
+			const k = ahead / (b.at - a.at);
+			return { x: pb.x + (pb.x - pa.x) * k, y: pb.y + (pb.y - pa.y) * k };
+		};
+		return {
+			...b,
+			ball: glide(a.ball, b.ball),
+			extraBalls: b.extraBalls.map((eb) => {
+				const ea = a.extraBalls.find((x) => x.id === eb.id);
+				return ea ? { ...eb, ...glide(ea, eb) } : eb;
+			})
+		};
 	}
 
 	function viewOf(snap: Snapshot, mine?: PaddlePose): ArenaView<string> {
@@ -368,6 +455,7 @@
 		camera.size = size;
 		if (!room || phase === 'lobby' || !canvas) return;
 
+		adaptDelay(dt);
 		const snap = interpolated(now);
 		if (!snap) return;
 		let view = viewOf(snap);
@@ -742,6 +830,7 @@
 				{/each}
 			</div>
 		{/if}
+		{#if showNet}<p class="net">{netText}</p>{/if}
 		<p class="hint">
 			Your goal is on the left. Move with <kbd>↑</kbd>/<kbd>↓</kbd> or <kbd>W</kbd>/<kbd>S</kbd>.
 			{#if roaming}
@@ -996,6 +1085,13 @@
 		margin-top: 4px;
 		color: var(--tertiary-color);
 		opacity: 1;
+	}
+
+	.net {
+		text-align: center;
+		font-family: monospace;
+		font-size: 0.8rem;
+		opacity: 0.7;
 	}
 
 	.hint,

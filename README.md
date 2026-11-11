@@ -37,6 +37,7 @@ Requires Node 22 (`nvm use`) and Docker (for Postgres).
 npm install     # installs every package in the workspace
 npm run db      # start Postgres on localhost:5435
 npm run dev     # frontend on http://localhost:5173, game server on ws://localhost:2567
+npm run dev:lan # same, but reachable from other devices on your network (http://<your-pc-ip>:5173)
 npm test        # engine tests (geometry, shape changes, simulated matches)
 npm run check   # type-check all three packages
 ```

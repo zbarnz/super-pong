@@ -4,6 +4,7 @@
   "scripts": {
     "db": "docker compose up -d",
     "dev": "concurrently -n web,game -c magenta,green \"npm -w frontend run dev\" \"npm -w game-server run dev\"",
+    "dev:lan": "concurrently -n web,game -c magenta,green \"npm -w frontend run dev -- --host\" \"npm -w game-server run dev\"",
     "test": "npm -w engine test",
     "check": "npm -w engine run check && npm -w frontend run check && npm -w game-server run check"
   },
